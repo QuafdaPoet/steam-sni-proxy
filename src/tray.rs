@@ -100,6 +100,12 @@ struct NOTIFYICONDATAW {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+    fn GetCurrentProcess() -> isize;
+    fn SetProcessWorkingSetSize(
+        h_process: isize,
+        dw_minimum_working_set_size: usize,
+        dw_maximum_working_set_size: usize,
+    ) -> i32;
     fn CreateMutexW(
         lp_mutex_attributes: *mut c_void,
         b_initial_owner: i32,
@@ -165,6 +171,12 @@ extern "system" {
 }
 
 static CONTROLLER: OnceLock<ProxyController> = OnceLock::new();
+
+fn trim_working_set() {
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -259,6 +271,7 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
         PostMessageW(hwnd, WM_NULL, 0, 0);
         DestroyMenu(hmenu);
     }
+    trim_working_set();
 }
 
 fn show_status_dialog(hwnd: isize, ctrl: &ProxyController) {
@@ -279,6 +292,7 @@ fn show_status_dialog(hwnd: isize, ctrl: &ProxyController) {
     unsafe {
         MessageBoxW(hwnd, body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONINFORMATION);
     }
+    trim_working_set();
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -432,6 +446,7 @@ pub fn run_tray() -> Result<(), Box<dyn std::error::Error>> {
             let nid = make_nid(hwnd, tip);
             Shell_NotifyIconW(NIM_ADD, &nid);
         }
+        trim_working_set();
 
         let mut msg = MSG {
             hwnd: 0,
