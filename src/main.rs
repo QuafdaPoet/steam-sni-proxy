@@ -1,15 +1,21 @@
+#![windows_subsystem = "windows"]
+
+mod tray;
+
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream as TokioTcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::{sleep, timeout};
 
-const LISTEN_ADDR: &str = "127.0.0.1:18888";
+pub const LISTEN_ADDR: &str = "127.0.0.1:18888";
 const MAX_CONCURRENT_TUNNELS: usize = 512;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -21,7 +27,7 @@ const DETACHED_PROCESS: u32 = 0x0000_0008;
 const REG_INTERNET_SETTINGS: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 const REG_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const PAC_URL: &str = "http://127.0.0.1:18888/proxy.pac";
+pub const PAC_URL: &str = "http://127.0.0.1:18888/proxy.pac";
 
 const ALLOWED_SUFFIXES: &[&str] = &[
     "steampowered.com",
@@ -59,6 +65,18 @@ extern "system" {
         lp_buffer: *mut std::ffi::c_void,
         dw_buffer_length: u32,
     ) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn AttachConsole(dw_process_id: u32) -> i32;
+}
+
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
 }
 
 fn notify_wininet_proxy_change() {
@@ -259,7 +277,150 @@ async fn handle_connection(mut client: TokioTcpStream) {
     );
 }
 
-fn run_server() -> Result<(), Box<dyn std::error::Error>> {
+struct ActiveDropCounter(Arc<AtomicU64>);
+impl Drop for ActiveDropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub struct ProxyController {
+    running: Arc<AtomicBool>,
+    active_tunnels: Arc<AtomicU64>,
+    total_connections: Arc<AtomicU64>,
+    shutdown: Arc<Notify>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ProxyController {
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            active_tunnels: Arc::new(AtomicU64::new(0)),
+            total_connections: Arc::new(AtomicU64::new(0)),
+            shutdown: Arc::new(Notify::new()),
+            worker: Mutex::new(None),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.active_tunnels.load(Ordering::Relaxed),
+            self.total_connections.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn start(&self) -> Result<(), String> {
+        let mut guard = self.worker.lock().unwrap();
+        if self.is_running() {
+            enable_windows_pac();
+            return Ok(());
+        }
+        if let Some(handle) = guard.take() {
+            let _ = handle.join();
+        }
+
+        let running = self.running.clone();
+        let active = self.active_tunnels.clone();
+        let total = self.total_connections.clone();
+        let shutdown = self.shutdown.clone();
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let handle = std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = tx.send(Err(e.to_string()));
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let listener = match TcpListener::bind(LISTEN_ADDR).await {
+                    Ok(l) => {
+                        running.store(true, Ordering::Relaxed);
+                        let _ = tx.send(Ok(()));
+                        l
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+
+                let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TUNNELS));
+                loop {
+                    tokio::select! {
+                        _ = shutdown.notified() => {
+                            break;
+                        }
+                        accept_res = listener.accept() => {
+                            let Ok((stream, _)) = accept_res else {
+                                continue;
+                            };
+                            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
+                            total.fetch_add(1, Ordering::Relaxed);
+                            active.fetch_add(1, Ordering::Relaxed);
+                            let active_clone = active.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                let _guard = ActiveDropCounter(active_clone);
+                                handle_connection(stream).await;
+                            });
+                        }
+                    }
+                }
+                running.store(false, Ordering::Relaxed);
+            });
+        });
+
+        match rx.recv() {
+            Ok(Ok(())) => {
+                *guard = Some(handle);
+                enable_windows_pac();
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                let _ = handle.join();
+                Err(e)
+            }
+            Err(e) => {
+                let _ = handle.join();
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn stop(&self) {
+        let mut guard = self.worker.lock().unwrap();
+        if self.is_running() {
+            self.shutdown.notify_waiters();
+        }
+        if let Some(handle) = guard.take() {
+            let _ = handle.join();
+        }
+        self.running.store(false, Ordering::Relaxed);
+        disable_windows_pac();
+    }
+
+    pub fn restart(&self) -> Result<(), String> {
+        self.stop();
+        self.start()
+    }
+}
+
+fn run_server_foreground() -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -306,23 +467,7 @@ fn run_reg(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-fn cmd_start() {
-    if !is_port_listening() {
-        let exe = std::env::current_exe().expect("cannot locate current executable");
-        Command::new(exe)
-            .arg("run")
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-            .spawn()
-            .expect("failed to start background proxy");
-
-        for _ in 0..20 {
-            if is_port_listening() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-
+pub fn enable_windows_pac() {
     run_reg(&[
         "add",
         REG_INTERNET_SETTINGS,
@@ -346,6 +491,55 @@ fn cmd_start() {
         "/f",
     ]);
     notify_wininet_proxy_change();
+}
+
+pub fn disable_windows_pac() {
+    run_reg(&[
+        "delete",
+        REG_INTERNET_SETTINGS,
+        "/v",
+        "AutoConfigURL",
+        "/f",
+    ]);
+    notify_wininet_proxy_change();
+}
+
+pub fn is_pac_enabled() -> bool {
+    Command::new("reg.exe")
+        .args(["query", REG_INTERNET_SETTINGS, "/v", "AutoConfigURL"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains(PAC_URL))
+        .unwrap_or(false)
+}
+
+pub fn is_startup_enabled() -> bool {
+    Command::new("reg.exe")
+        .args(["query", REG_RUN_KEY, "/v", "SteamSNIProxy"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn cmd_start() {
+    if !is_port_listening() {
+        let exe = std::env::current_exe().expect("cannot locate current executable");
+        Command::new(exe)
+            .arg("tray")
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+            .expect("failed to start tray proxy");
+
+        for _ in 0..20 {
+            if is_port_listening() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else {
+        enable_windows_pac();
+    }
 
     if is_port_listening() {
         println!("Steam SNI Proxy is running on {LISTEN_ADDR} with PAC enabled ({PAC_URL}).");
@@ -355,14 +549,7 @@ fn cmd_start() {
 }
 
 fn cmd_stop() {
-    run_reg(&[
-        "delete",
-        REG_INTERNET_SETTINGS,
-        "/v",
-        "AutoConfigURL",
-        "/f",
-    ]);
-    notify_wininet_proxy_change();
+    disable_windows_pac();
 
     let my_pid = std::process::id();
     let filter = format!("PID ne {my_pid}");
@@ -376,22 +563,18 @@ fn cmd_stop() {
 
 fn cmd_status() {
     let running = is_port_listening();
-    let pac_out = Command::new("reg.exe")
-        .args(["query", REG_INTERNET_SETTINGS, "/v", "AutoConfigURL"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-    let pac_active = pac_out
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(PAC_URL))
-        .unwrap_or(false);
+    let pac_active = is_pac_enabled();
+    let startup = is_startup_enabled();
 
     println!("Proxy ({LISTEN_ADDR}): {}", if running { "RUNNING" } else { "STOPPED" });
     println!("Windows PAC: {}", if pac_active { "ENABLED" } else { "DISABLED" });
+    println!("Startup: {}", if startup { "ENABLED" } else { "DISABLED" });
 }
 
-fn cmd_startup(enable: bool) {
+pub fn cmd_startup(enable: bool) {
     if enable {
         let exe = std::env::current_exe().expect("cannot locate current executable");
-        let val = format!("\"{}\" start", exe.display());
+        let val = format!("\"{}\"", exe.display());
         if run_reg(&[
             "add",
             REG_RUN_KEY,
@@ -412,29 +595,42 @@ fn cmd_startup(enable: bool) {
 }
 
 fn main() {
-    let arg = std::env::args().nth(1).unwrap_or_else(|| "run".to_string());
-    match arg.as_str() {
-        "run" => {
-            if let Err(e) = run_server() {
-                eprintln!("Proxy error: {e}");
+    let arg = std::env::args().nth(1);
+    match arg.as_deref() {
+        None | Some("tray") => {
+            if let Err(e) = tray::run_tray() {
+                eprintln!("Tray error: {e}");
                 std::process::exit(1);
             }
         }
-        "start" => cmd_start(),
-        "stop" => cmd_stop(),
-        "status" => cmd_status(),
-        "startup-on" => cmd_startup(true),
-        "startup-off" => cmd_startup(false),
-        _ => {
-            println!(
-                "Usage: steam-sni-proxy [run|start|stop|status|startup-on|startup-off]\n  \
-                 run         Run proxy in foreground (default)\n  \
-                 start       Start proxy silently in background & enable Windows PAC\n  \
-                 stop        Stop background proxy & remove Windows PAC\n  \
-                 status      Show proxy and PAC status\n  \
-                 startup-on  Auto-start on Windows login\n  \
-                 startup-off Disable auto-start"
-            );
+        Some(cmd) => {
+            attach_parent_console();
+            match cmd {
+                "run" => {
+                    if let Err(e) = run_server_foreground() {
+                        eprintln!("Proxy error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+                "start" => cmd_start(),
+                "stop" => cmd_stop(),
+                "status" => cmd_status(),
+                "startup-on" => cmd_startup(true),
+                "startup-off" => cmd_startup(false),
+                _ => {
+                    println!(
+                        "Usage: steam-sni-proxy [tray|run|start|stop|status|startup-on|startup-off]\n  \
+                         (no args)   Launch native Windows system tray and start proxy\n  \
+                         tray        Same as default\n  \
+                         run         Run proxy in foreground\n  \
+                         start       Start tray proxy in background & enable Windows PAC\n  \
+                         stop        Stop background proxy & remove Windows PAC\n  \
+                         status      Show proxy, PAC, and startup status\n  \
+                         startup-on  Auto-start on Windows login\n  \
+                         startup-off Disable auto-start"
+                    );
+                }
+            }
         }
     }
 }
