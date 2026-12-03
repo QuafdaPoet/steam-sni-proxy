@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod dns;
 mod tray;
 
 use std::net::{SocketAddr, TcpStream};
@@ -165,7 +166,7 @@ async fn relay_with_optional_split<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut buf = vec![0u8; 16384];
+    let mut buf = [0u8; 8192];
     let mut first = split_client_hello;
     loop {
         let n = match reader.read(&mut buf).await {
@@ -248,13 +249,29 @@ async fn handle_connection(mut client: TokioTcpStream) {
         return;
     }
 
-    let Ok(Ok(remote)) = timeout(CONNECT_TIMEOUT, TokioTcpStream::connect((host.as_str(), port))).await
-    else {
-        let _ = client
-            .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
-            .await;
-        let _ = client.shutdown().await;
-        return;
+    let remote = if let Some(ips) = dns::resolve_via_google(&host).await {
+        let addrs: Vec<SocketAddr> = ips.into_iter().map(|ip| SocketAddr::new(ip, port)).collect();
+        match timeout(CONNECT_TIMEOUT, TokioTcpStream::connect(addrs.as_slice())).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = client.shutdown().await;
+                return;
+            }
+        }
+    } else {
+        match timeout(CONNECT_TIMEOUT, TokioTcpStream::connect((host.as_str(), port))).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                let _ = client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = client.shutdown().await;
+                return;
+            }
+        }
     };
 
     let _ = client.set_nodelay(true);
@@ -594,6 +611,30 @@ pub fn cmd_startup(enable: bool) {
     }
 }
 
+pub fn cmd_set_google_dns() -> i32 {
+    let ps = concat!(
+        "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and ",
+        "$_.InterfaceDescription -notlike '*Tailscale*' -and ",
+        "$_.InterfaceDescription -notlike '*Loopback*' } | ForEach-Object { ",
+        "Set-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex ",
+        "-ServerAddresses ('8.8.8.8','8.8.4.4','2001:4860:4860::8888','2001:4860:4860::8844') }"
+    );
+    match Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+    {
+        Ok(s) if s.success() => {
+            println!("Set Google DNS (IPv4 + IPv6) on active network adapters.");
+            0
+        }
+        _ => {
+            eprintln!("Failed to set Google DNS (Administrator privileges required).");
+            1
+        }
+    }
+}
+
 fn main() {
     let arg = std::env::args().nth(1);
     match arg.as_deref() {
@@ -617,17 +658,19 @@ fn main() {
                 "status" => cmd_status(),
                 "startup-on" => cmd_startup(true),
                 "startup-off" => cmd_startup(false),
+                "set-google-dns" => std::process::exit(cmd_set_google_dns()),
                 _ => {
                     println!(
-                        "Usage: steam-sni-proxy [tray|run|start|stop|status|startup-on|startup-off]\n  \
-                         (no args)   Launch native Windows system tray and start proxy\n  \
-                         tray        Same as default\n  \
-                         run         Run proxy in foreground\n  \
-                         start       Start tray proxy in background & enable Windows PAC\n  \
-                         stop        Stop background proxy & remove Windows PAC\n  \
-                         status      Show proxy, PAC, and startup status\n  \
-                         startup-on  Auto-start on Windows login\n  \
-                         startup-off Disable auto-start"
+                        "Usage: steam-sni-proxy [tray|run|start|stop|status|startup-on|startup-off|set-google-dns]\n  \
+                         (no args)       Launch native Windows system tray and start proxy\n  \
+                         tray            Same as default\n  \
+                         run             Run proxy in foreground\n  \
+                         start           Start tray proxy in background & enable Windows PAC\n  \
+                         stop            Stop background proxy & remove Windows PAC\n  \
+                         status          Show proxy, PAC, and startup status\n  \
+                         startup-on      Auto-start on Windows login\n  \
+                         startup-off     Disable auto-start\n  \
+                         set-google-dns  Set system IPv4/IPv6 DNS to Google (requires Admin)"
                     );
                 }
             }

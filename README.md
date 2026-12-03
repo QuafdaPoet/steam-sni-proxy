@@ -1,16 +1,18 @@
 # steam-sni-proxy
 
-Ultra-lightweight **Steam-only** local HTTP `CONNECT` proxy in Rust for Windows with a **native Win32 system tray** (`Shell_NotifyIconW`).
-Splits the initial `TLS ClientHello` into small TCP segments to bypass ISP SNI/DPI blocking without a VPN or kernel driver, and serves `/proxy.pac` so **only Steam domains** use the proxy while all other traffic goes `DIRECT`.
+Ultra-lightweight **Steam-only** local HTTP `CONNECT` proxy in Rust for Windows with a **native Win32 system tray** (`Shell_NotifyIconW`) and **built-in Google DNS (`8.8.8.8` / `8.8.4.4`) resolver**.
+Bypasses both ISP DNS poisoning and SNI/DPI blocking without a VPN, kernel driver, or Administrator privileges, and serves `/proxy.pac` so **only Steam domains** use the proxy while all other traffic goes `DIRECT`.
 
 ## Features
 
-- **Single tiny binary** (~382 KB), single-process (in-process `tokio` `current_thread` + native Win32 message loop) — **no WebView, Tauri, Electron, or separate UI process**.
-- **Low footprint for 24/24 operation**: ~2.5 MB private memory (~11.2 MB working set), ~0% idle CPU.
+- **Single tiny binary** (~399 KB), single-process (in-process `tokio` `current_thread` + native Win32 message loop) — **no WebView, Tauri, Electron, or separate UI process**.
+- **Low footprint for 24/24 operation**: ~2.33 MB private memory (~10.77 MB working set), ~0% idle CPU.
+- **Built-in Google DNS resolver (Steam-only, no Admin required)**: resolves Steam hostnames directly against `8.8.8.8:53` / `8.8.4.4:53` with a bounded TTL cache and rejects poisoned loopback (`127.x`) answers.
 - **Native Windows System Tray**:
   - **Start** / **Stop** / **Restart** (controls the in-process proxy thread + Windows PAC)
   - **Status...** (live proxy, PAC, startup, active tunnels, total connections)
   - **Launch at Startup** (toggles `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`)
+  - **Apply Google DNS (Admin)...** (optional UAC-elevated helper to set system IPv4/IPv6 DNS to Google on active adapters)
   - **Exit** (stops proxy, removes Windows PAC, removes tray icon)
 - **Strict Steam-only policy**:
   - `GET /proxy.pac` routes only Steam domains (`*.steampowered.com`, `*.steamcommunity.com`, `*.steamstatic.com`, `*.steamcontent.com`, `*.steamgames.com`, `*.steam-chat.com`, `steamcdn-a.akamaihd.net`) to `127.0.0.1:18888`, and everything else `DIRECT`.
@@ -33,4 +35,5 @@ cargo build --release
 .\target\release\steam-sni-proxy.exe status
 .\target\release\steam-sni-proxy.exe startup-on
 .\target\release\steam-sni-proxy.exe startup-off
+.\target\release\steam-sni-proxy.exe set-google-dns
 ```

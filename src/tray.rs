@@ -43,7 +43,8 @@ const ID_STOP: usize = 1002;
 const ID_RESTART: usize = 1003;
 const ID_STATUS: usize = 1004;
 const ID_STARTUP: usize = 1005;
-const ID_EXIT: usize = 1006;
+const ID_SET_DNS: usize = 1006;
+const ID_EXIT: usize = 1007;
 
 #[repr(C)]
 struct POINT {
@@ -153,6 +154,14 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NOTIFYICONDATAW) -> i32;
+    fn ShellExecuteW(
+        hwnd: isize,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
 }
 
 static CONTROLLER: OnceLock<ProxyController> = OnceLock::new();
@@ -222,6 +231,7 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
         let lbl_restart = to_wide("Restart");
         let lbl_status = to_wide("Status...");
         let lbl_startup = to_wide("Launch at Startup");
+        let lbl_set_dns = to_wide("Apply Google DNS (Admin)...");
         let lbl_exit = to_wide("Exit");
 
         AppendMenuW(hmenu, start_flags, ID_START, lbl_start.as_ptr());
@@ -230,6 +240,7 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
         AppendMenuW(hmenu, MF_STRING, ID_STATUS, lbl_status.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(hmenu, startup_flags, ID_STARTUP, lbl_startup.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, ID_SET_DNS, lbl_set_dns.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(hmenu, MF_STRING, ID_EXIT, lbl_exit.as_ptr());
 
@@ -319,6 +330,21 @@ unsafe extern "system" fn wnd_proc(
                     }
                     ID_STARTUP => {
                         cmd_startup(!is_startup_enabled());
+                    }
+                    ID_SET_DNS => {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let verb = to_wide("runas");
+                            let file = to_wide(&exe.display().to_string());
+                            let params = to_wide("set-google-dns");
+                            ShellExecuteW(
+                                hwnd,
+                                verb.as_ptr(),
+                                file.as_ptr(),
+                                params.as_ptr(),
+                                null(),
+                                0,
+                            );
+                        }
                     }
                     ID_EXIT => {
                         ctrl.stop();
