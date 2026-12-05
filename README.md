@@ -18,6 +18,10 @@ Bypasses both ISP DNS poisoning and SNI/DPI blocking without a VPN, kernel drive
   - `GET /proxy.pac` routes only Steam domains (`*.steampowered.com`, `*.steamcommunity.com`, `*.steamstatic.com`, `*.steamcontent.com`, `*.steamgames.com`, `*.steam-chat.com`, `steamcdn-a.akamaihd.net`) to `127.0.0.1:18888`, and everything else `DIRECT`.
   - Any non-Steam `CONNECT` request sent directly to the proxy is rejected with `403 Forbidden (Steam Only)`.
 
+## Download
+
+Download the latest `steam-sni-proxy.exe` (or `.zip`) from the [Releases](https://github.com/QuafdaPoet/steam-sni-proxy/releases/latest) page and double-click `steam-sni-proxy.exe` to run. No installation, VPN, or Administrator privileges required.
+
 ## Usage
 
 Double-click `steam-sni-proxy.exe` to launch the native system tray and start the proxy automatically, or use CLI subcommands:
