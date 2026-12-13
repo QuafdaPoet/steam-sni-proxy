@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
 mod dns;
+mod rules;
 mod tray;
+mod ui;
 
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
@@ -30,34 +32,6 @@ const REG_INTERNET_SETTINGS: &str =
 const REG_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 pub const PAC_URL: &str = "http://127.0.0.1:18888/proxy.pac";
 
-const ALLOWED_SUFFIXES: &[&str] = &[
-    "steampowered.com",
-    "steamcommunity.com",
-    "steamstatic.com",
-    "steamcontent.com",
-    "steamgames.com",
-    "steam-chat.com",
-];
-const ALLOWED_EXACT: &[&str] = &["steamcdn-a.akamaihd.net"];
-
-const PAC_BODY: &str = concat!(
-    "function FindProxyForURL(url, host) {\n",
-    "  host = host.toLowerCase();\n",
-    "  if (\n",
-    "    dnsDomainIs(host, \".steampowered.com\") || host === \"steampowered.com\" ||\n",
-    "    dnsDomainIs(host, \".steamcommunity.com\") || host === \"steamcommunity.com\" ||\n",
-    "    dnsDomainIs(host, \".steamstatic.com\") || host === \"steamstatic.com\" ||\n",
-    "    dnsDomainIs(host, \".steamcontent.com\") || host === \"steamcontent.com\" ||\n",
-    "    dnsDomainIs(host, \".steamgames.com\") || host === \"steamgames.com\" ||\n",
-    "    dnsDomainIs(host, \".steam-chat.com\") || host === \"steam-chat.com\" ||\n",
-    "    host === \"steamcdn-a.akamaihd.net\"\n",
-    "  ) {\n",
-    "    return \"PROXY 127.0.0.1:18888\";\n",
-    "  }\n",
-    "  return \"DIRECT\";\n",
-    "}\n"
-);
-
 #[link(name = "wininet")]
 extern "system" {
     fn InternetSetOptionW(
@@ -80,7 +54,7 @@ fn attach_parent_console() {
     }
 }
 
-fn notify_wininet_proxy_change() {
+pub fn notify_wininet_proxy_change() {
     const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
     const INTERNET_OPTION_REFRESH: u32 = 37;
     unsafe {
@@ -97,22 +71,6 @@ fn notify_wininet_proxy_change() {
             0,
         );
     }
-}
-
-fn is_allowed_steam_host(host: &str) -> bool {
-    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
-    if h.is_empty() {
-        return false;
-    }
-    if ALLOWED_EXACT.iter().any(|&exact| h == exact) {
-        return true;
-    }
-    ALLOWED_SUFFIXES.iter().any(|&suffix| {
-        h == suffix
-            || (h.len() > suffix.len()
-                && h.ends_with(suffix)
-                && h.as_bytes()[h.len() - suffix.len() - 1] == b'.')
-    })
 }
 
 fn parse_host_port(target: &str) -> Option<(String, u16)> {
@@ -197,7 +155,7 @@ async fn relay_with_optional_split<R, W>(
     let _ = writer.shutdown().await;
 }
 
-async fn handle_connection(mut client: TokioTcpStream) {
+async fn handle_connection(mut client: TokioTcpStream, rules: rules::RulesStore) {
     let Some(headers) = read_http_headers(&mut client).await else {
         return;
     };
@@ -207,10 +165,11 @@ async fn handle_connection(mut client: TokioTcpStream) {
     let target = parts.next().unwrap_or("");
 
     if method.eq_ignore_ascii_case("GET") && target.starts_with("/proxy.pac") {
+        let pac = rules.pac_body();
         let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{}",
-            PAC_BODY.len(),
-            PAC_BODY
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nConnection: close\r\n\r\n{}",
+            pac.len(),
+            pac
         );
         let _ = client.write_all(resp.as_bytes()).await;
         let _ = client.shutdown().await;
@@ -227,7 +186,7 @@ async fn handle_connection(mut client: TokioTcpStream) {
 
     if !method.eq_ignore_ascii_case("CONNECT") {
         let _ = client
-            .write_all(b"HTTP/1.1 403 Forbidden (Steam Only)\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 403 Forbidden (Allowed Hosts Only)\r\nConnection: close\r\n\r\n")
             .await;
         let _ = client.shutdown().await;
         return;
@@ -241,9 +200,9 @@ async fn handle_connection(mut client: TokioTcpStream) {
         return;
     };
 
-    if !is_allowed_steam_host(&host) {
+    if !rules.is_allowed_host(&host) {
         let _ = client
-            .write_all(b"HTTP/1.1 403 Forbidden (Steam Only)\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 403 Forbidden (Not in Allowed List)\r\nConnection: close\r\n\r\n")
             .await;
         let _ = client.shutdown().await;
         return;
@@ -306,6 +265,7 @@ pub struct ProxyController {
     active_tunnels: Arc<AtomicU64>,
     total_connections: Arc<AtomicU64>,
     shutdown: Arc<Notify>,
+    rules: rules::RulesStore,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -316,8 +276,17 @@ impl ProxyController {
             active_tunnels: Arc::new(AtomicU64::new(0)),
             total_connections: Arc::new(AtomicU64::new(0)),
             shutdown: Arc::new(Notify::new()),
+            rules: rules::RulesStore::load(),
             worker: Mutex::new(None),
         }
+    }
+
+    pub fn rules(&self) -> &rules::RulesStore {
+        &self.rules
+    }
+
+    pub fn reload_rules(&self) {
+        self.rules.reload();
     }
 
     pub fn is_running(&self) -> bool {
@@ -345,6 +314,7 @@ impl ProxyController {
         let active = self.active_tunnels.clone();
         let total = self.total_connections.clone();
         let shutdown = self.shutdown.clone();
+        let rules = self.rules.clone();
 
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -390,10 +360,11 @@ impl ProxyController {
                             total.fetch_add(1, Ordering::Relaxed);
                             active.fetch_add(1, Ordering::Relaxed);
                             let active_clone = active.clone();
+                            let rules_clone = rules.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 let _guard = ActiveDropCounter(active_clone);
-                                handle_connection(stream).await;
+                                handle_connection(stream, rules_clone).await;
                             });
                         }
                     }
@@ -438,6 +409,7 @@ impl ProxyController {
 }
 
 fn run_server_foreground() -> Result<(), Box<dyn std::error::Error>> {
+    let rules = rules::RulesStore::load();
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -459,9 +431,10 @@ fn run_server_foreground() -> Result<(), Box<dyn std::error::Error>> {
                         drop(stream);
                         continue;
                     };
+                    let rules_clone = rules.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        handle_connection(stream).await;
+                        handle_connection(stream, rules_clone).await;
                     });
                 }
             }
@@ -582,10 +555,109 @@ fn cmd_status() {
     let running = is_port_listening();
     let pac_active = is_pac_enabled();
     let startup = is_startup_enabled();
+    let snap = rules::RulesStore::load().snapshot();
+    let enabled_presets: Vec<&str> = rules::PRESETS
+        .iter()
+        .filter(|p| snap.config.is_preset_enabled(p.id))
+        .map(|p| p.id)
+        .collect();
 
     println!("Proxy ({LISTEN_ADDR}): {}", if running { "RUNNING" } else { "STOPPED" });
     println!("Windows PAC: {}", if pac_active { "ENABLED" } else { "DISABLED" });
     println!("Startup: {}", if startup { "ENABLED" } else { "DISABLED" });
+    println!(
+        "Enabled presets: {}",
+        if enabled_presets.is_empty() {
+            "none".to_string()
+        } else {
+            enabled_presets.join(", ")
+        }
+    );
+    println!("Custom domains: {}", snap.config.custom_domains.len());
+    println!("Rules file: {}", rules::config_path().display());
+}
+
+fn cmd_list() {
+    let snap = rules::RulesStore::load().snapshot();
+    println!("Rules file: {}", rules::config_path().display());
+    println!("\nApps (presets):");
+    for p in rules::PRESETS.iter().filter(|p| p.kind == rules::PresetKind::App) {
+        let mark = if snap.config.is_preset_enabled(p.id) { "ON " } else { "OFF" };
+        println!("  [{mark}] {:<10} ({})", p.id, p.label);
+    }
+    println!("\nWebsites (presets):");
+    for p in rules::PRESETS.iter().filter(|p| p.kind == rules::PresetKind::Web) {
+        let mark = if snap.config.is_preset_enabled(p.id) { "ON " } else { "OFF" };
+        println!("  [{mark}] {:<10} ({})", p.id, p.label);
+    }
+    println!("\nCustom domains:");
+    if snap.config.custom_domains.is_empty() {
+        println!("  (none)");
+    } else {
+        for d in &snap.config.custom_domains {
+            println!("  - {d}");
+        }
+    }
+}
+
+fn cmd_preset(id: &str, enable: bool) {
+    let store = rules::RulesStore::load();
+    match store.set_preset(id, enable) {
+        Ok(_) => {
+            tray::notify_tray_window(tray::WM_RELOAD_RULES);
+            println!(
+                "Preset '{id}' {}.",
+                if enable { "enabled" } else { "disabled" }
+            );
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_add(raw: &str) {
+    let store = rules::RulesStore::load();
+    match store.add_custom_domain(raw) {
+        Ok(dom) => {
+            tray::notify_tray_window(tray::WM_RELOAD_RULES);
+            println!("Added custom domain: {dom}");
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_remove(raw: &str) {
+    let store = rules::RulesStore::load();
+    match store.remove_custom_domain(raw) {
+        Ok(true) => {
+            tray::notify_tray_window(tray::WM_RELOAD_RULES);
+            println!("Removed custom domain: {raw}");
+        }
+        Ok(false) => {
+            println!("Domain not found in custom list: {raw}");
+        }
+        Err(e) => {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_config() {
+    if !is_port_listening() {
+        cmd_start();
+    }
+    for _ in 0..10 {
+        if tray::notify_tray_window(tray::WM_OPEN_SETTINGS) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn cmd_startup(enable: bool) {
@@ -636,7 +708,8 @@ pub fn cmd_set_google_dns() -> i32 {
 }
 
 fn main() {
-    let arg = std::env::args().nth(1);
+    let mut args = std::env::args().skip(1);
+    let arg = args.next();
     match arg.as_deref() {
         None | Some("tray") => {
             if let Err(e) = tray::run_tray() {
@@ -656,21 +729,57 @@ fn main() {
                 "start" => cmd_start(),
                 "stop" => cmd_stop(),
                 "status" => cmd_status(),
+                "list" => cmd_list(),
+                "config" => cmd_config(),
+                "enable" => {
+                    let Some(id) = args.next() else {
+                        eprintln!("Usage: steam-sni-proxy enable <preset_id>");
+                        std::process::exit(1);
+                    };
+                    cmd_preset(&id, true);
+                }
+                "disable" => {
+                    let Some(id) = args.next() else {
+                        eprintln!("Usage: steam-sni-proxy disable <preset_id>");
+                        std::process::exit(1);
+                    };
+                    cmd_preset(&id, false);
+                }
+                "add" => {
+                    let Some(dom) = args.next() else {
+                        eprintln!("Usage: steam-sni-proxy add <domain_or_url>");
+                        std::process::exit(1);
+                    };
+                    cmd_add(&dom);
+                }
+                "remove" => {
+                    let Some(dom) = args.next() else {
+                        eprintln!("Usage: steam-sni-proxy remove <domain_or_url>");
+                        std::process::exit(1);
+                    };
+                    cmd_remove(&dom);
+                }
                 "startup-on" => cmd_startup(true),
                 "startup-off" => cmd_startup(false),
                 "set-google-dns" => std::process::exit(cmd_set_google_dns()),
                 _ => {
                     println!(
-                        "Usage: steam-sni-proxy [tray|run|start|stop|status|startup-on|startup-off|set-google-dns]\n  \
-                         (no args)       Launch native Windows system tray and start proxy\n  \
-                         tray            Same as default\n  \
-                         run             Run proxy in foreground\n  \
-                         start           Start tray proxy in background & enable Windows PAC\n  \
-                         stop            Stop background proxy & remove Windows PAC\n  \
-                         status          Show proxy, PAC, and startup status\n  \
-                         startup-on      Auto-start on Windows login\n  \
-                         startup-off     Disable auto-start\n  \
-                         set-google-dns  Set system IPv4/IPv6 DNS to Google (requires Admin)"
+                        "Usage: steam-sni-proxy [command]\n  \
+                         (no args)          Launch native Windows system tray and start proxy\n  \
+                         tray               Same as default\n  \
+                         run                Run proxy in foreground\n  \
+                         start              Start tray proxy in background & enable Windows PAC\n  \
+                         stop               Stop background proxy & remove Windows PAC\n  \
+                         status             Show proxy, PAC, startup, and active rules status\n  \
+                         config             Open native Apps & Websites settings window\n  \
+                         list               List app/website presets and custom domains\n  \
+                         enable <preset>    Enable a preset (steam, epic, riot, battlenet, roblox, reddit, medium, x, pixiv, bbc, fanbox)\n  \
+                         disable <preset>   Disable a preset\n  \
+                         add <domain>       Add a custom website/domain\n  \
+                         remove <domain>    Remove a custom website/domain\n  \
+                         startup-on         Auto-start on Windows login\n  \
+                         startup-off        Disable auto-start\n  \
+                         set-google-dns     Set system IPv4/IPv6 DNS to Google (requires Admin)"
                     );
                 }
             }
@@ -683,17 +792,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allows_steam_domains_only() {
-        assert!(is_allowed_steam_host("store.steampowered.com"));
-        assert!(is_allowed_steam_host("steamcommunity.com"));
-        assert!(is_allowed_steam_host("shared.fastly.steamstatic.com"));
-        assert!(is_allowed_steam_host("steamcdn-a.akamaihd.net"));
-        assert!(is_allowed_steam_host("STORE.STEAMCOMMUNITY.COM."));
+    fn allows_steam_domains_by_default() {
+        let snap = rules::RulesSnapshot::from_config(rules::RulesConfig::default());
+        assert!(snap.is_allowed_host("store.steampowered.com"));
+        assert!(snap.is_allowed_host("steamcommunity.com"));
+        assert!(snap.is_allowed_host("shared.fastly.steamstatic.com"));
+        assert!(snap.is_allowed_host("steamcdn-a.akamaihd.net"));
+        assert!(snap.is_allowed_host("STORE.STEAMCOMMUNITY.COM."));
 
-        assert!(!is_allowed_steam_host("example.com"));
-        assert!(!is_allowed_steam_host("steampowered.com.evil.com"));
-        assert!(!is_allowed_steam_host("notsteampowered.com"));
-        assert!(!is_allowed_steam_host(""));
+        assert!(!snap.is_allowed_host("example.com"));
+        assert!(!snap.is_allowed_host("steampowered.com.evil.com"));
+        assert!(!snap.is_allowed_host("notsteampowered.com"));
+        assert!(!snap.is_allowed_host(""));
     }
 
     #[test]

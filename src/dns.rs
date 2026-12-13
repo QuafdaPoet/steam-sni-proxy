@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,9 @@ use tokio::time::timeout;
 const GOOGLE_DNS_PRIMARY: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53));
 const GOOGLE_DNS_SECONDARY: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(8, 8, 4, 4), 53));
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
-const MAX_CACHE_ENTRIES: usize = 128;
+const MAX_CACHE_ENTRIES: usize = 256;
+
+static NEXT_TX_ID: AtomicU16 = AtomicU16::new(1);
 
 struct CacheEntry {
     ips: Vec<IpAddr>,
@@ -136,7 +139,8 @@ fn parse_dns_response(pkt: &[u8], expected_tx_id: u16) -> Option<(Vec<IpAddr>, u
 }
 
 async fn query_server(host: &str, server: SocketAddr) -> Option<(Vec<IpAddr>, u32)> {
-    let tx_id = (Instant::now().elapsed().subsec_nanos() as u16) ^ 0x5A3C;
+    let seq = NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
+    let tx_id = seq ^ (Instant::now().elapsed().subsec_nanos() as u16) ^ 0x5A3C;
     let query = build_dns_query(host, tx_id)?;
     let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
     sock.connect(server).await.ok()?;

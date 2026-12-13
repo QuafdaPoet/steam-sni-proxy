@@ -2,8 +2,10 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
+use crate::rules::{PresetKind, PRESETS};
 use crate::{
-    cmd_startup, is_startup_enabled, ProxyController, LISTEN_ADDR, PAC_URL,
+    cmd_startup, is_startup_enabled, notify_wininet_proxy_change, ui, ProxyController,
+    LISTEN_ADDR, PAC_URL,
 };
 
 const WM_NULL: u32 = 0x0000;
@@ -11,6 +13,8 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_USER: u32 = 0x0400;
 const WM_TRAYICON: u32 = WM_USER + 1;
+pub const WM_RELOAD_RULES: u32 = WM_USER + 2;
+pub const WM_OPEN_SETTINGS: u32 = WM_USER + 3;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 
@@ -25,6 +29,7 @@ const NIF_TIP: u32 = 0x0000_0004;
 const MF_STRING: u32 = 0x0000_0000;
 const MF_GRAYED: u32 = 0x0000_0001;
 const MF_CHECKED: u32 = 0x0000_0008;
+const MF_POPUP: u32 = 0x0000_0010;
 const MF_SEPARATOR: u32 = 0x0000_0800;
 
 const TPM_LEFTALIGN: u32 = 0x0000;
@@ -45,6 +50,8 @@ const ID_STATUS: usize = 1004;
 const ID_STARTUP: usize = 1005;
 const ID_SET_DNS: usize = 1006;
 const ID_EXIT: usize = 1007;
+const ID_MANAGE: usize = 1008;
+const ID_QUICK_PRESET_BASE: usize = 1100;
 
 #[repr(C)]
 struct POINT {
@@ -139,6 +146,8 @@ extern "system" {
     fn DispatchMessageW(lp_msg: *const MSG) -> isize;
     fn PostQuitMessage(n_exit_code: i32);
     fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
+    fn IsDialogMessageW(h_dlg: isize, lp_msg: *const MSG) -> i32;
     fn LoadIconW(h_instance: isize, lp_icon_name: *const u16) -> isize;
     fn CreatePopupMenu() -> isize;
     fn AppendMenuW(h_menu: isize, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
@@ -172,9 +181,29 @@ extern "system" {
 
 static CONTROLLER: OnceLock<ProxyController> = OnceLock::new();
 
-fn trim_working_set() {
+pub(crate) fn trim_working_set() {
     unsafe {
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+pub fn notify_tray_window(msg: u32) -> bool {
+    let class_name = to_wide("SteamSNIProxyTrayWindow");
+    unsafe {
+        let hwnd = FindWindowW(class_name.as_ptr(), null());
+        if hwnd != 0 {
+            PostMessageW(hwnd, msg, 0, 0);
+            return true;
+        }
+    }
+    false
+}
+
+fn on_rules_changed() {
+    if let Some(ctrl) = CONTROLLER.get() {
+        if ctrl.is_running() {
+            notify_wininet_proxy_change();
+        }
     }
 }
 
@@ -227,6 +256,7 @@ fn update_tray_tip(hwnd: isize, ctrl: &ProxyController) {
 fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
     let running = ctrl.is_running();
     let startup = is_startup_enabled();
+    let snap = ctrl.rules().snapshot();
 
     unsafe {
         let hmenu = CreatePopupMenu();
@@ -241,6 +271,8 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
         let lbl_start = to_wide("Start");
         let lbl_stop = to_wide("Stop");
         let lbl_restart = to_wide("Restart");
+        let lbl_manage = to_wide("Manage Apps && Websites...");
+        let lbl_quick = to_wide("Quick Toggle");
         let lbl_status = to_wide("Status...");
         let lbl_startup = to_wide("Launch at Startup");
         let lbl_set_dns = to_wide("Apply Google DNS (Admin)...");
@@ -249,6 +281,43 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
         AppendMenuW(hmenu, start_flags, ID_START, lbl_start.as_ptr());
         AppendMenuW(hmenu, stop_flags, ID_STOP, lbl_stop.as_ptr());
         AppendMenuW(hmenu, MF_STRING, ID_RESTART, lbl_restart.as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
+        AppendMenuW(hmenu, MF_STRING, ID_MANAGE, lbl_manage.as_ptr());
+
+        let hsub = CreatePopupMenu();
+        if hsub != 0 {
+            for (idx, preset) in PRESETS
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.kind == PresetKind::App)
+            {
+                let flags = MF_STRING
+                    | if snap.config.is_preset_enabled(preset.id) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                let lbl = to_wide(preset.label);
+                AppendMenuW(hsub, flags, ID_QUICK_PRESET_BASE + idx, lbl.as_ptr());
+            }
+            AppendMenuW(hsub, MF_SEPARATOR, 0, null());
+            for (idx, preset) in PRESETS
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.kind == PresetKind::Web)
+            {
+                let flags = MF_STRING
+                    | if snap.config.is_preset_enabled(preset.id) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    };
+                let lbl = to_wide(preset.label);
+                AppendMenuW(hsub, flags, ID_QUICK_PRESET_BASE + idx, lbl.as_ptr());
+            }
+            AppendMenuW(hmenu, MF_STRING | MF_POPUP, hsub as usize, lbl_quick.as_ptr());
+        }
+
         AppendMenuW(hmenu, MF_STRING, ID_STATUS, lbl_status.as_ptr());
         AppendMenuW(hmenu, MF_SEPARATOR, 0, null());
         AppendMenuW(hmenu, startup_flags, ID_STARTUP, lbl_startup.as_ptr());
@@ -279,12 +348,27 @@ fn show_status_dialog(hwnd: isize, ctrl: &ProxyController) {
     let pac_active = crate::is_pac_enabled();
     let startup = is_startup_enabled();
     let (active, total) = ctrl.stats();
+    let snap = ctrl.rules().snapshot();
+
+    let mut active_labels: Vec<&str> = PRESETS
+        .iter()
+        .filter(|p| snap.config.is_preset_enabled(p.id))
+        .map(|p| p.label)
+        .collect();
+    let preset_summary = if active_labels.is_empty() {
+        "None".to_string()
+    } else {
+        active_labels.sort_unstable();
+        active_labels.join(", ")
+    };
 
     let body = format!(
-        "Proxy ({LISTEN_ADDR}): {}\nWindows PAC ({PAC_URL}): {}\nLaunch at Startup: {}\nActive Tunnels: {active}\nTotal Connections: {total}",
+        "Proxy ({LISTEN_ADDR}): {}\nWindows PAC ({PAC_URL}): {}\nLaunch at Startup: {}\nEnabled Presets: {}\nCustom Domains: {}\nActive Tunnels: {active}\nTotal Connections: {total}",
         if running { "RUNNING" } else { "STOPPED" },
         if pac_active { "ENABLED" } else { "DISABLED" },
         if startup { "ENABLED" } else { "DISABLED" },
+        preset_summary,
+        snap.config.custom_domains.len(),
     );
 
     let title_w = to_wide("Steam SNI Proxy Status");
@@ -315,9 +399,33 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_RELOAD_RULES => {
+            if let Some(ctrl) = CONTROLLER.get() {
+                ctrl.reload_rules();
+                if ctrl.is_running() {
+                    notify_wininet_proxy_change();
+                }
+                ui::refresh_settings_window();
+            }
+            0
+        }
+        WM_OPEN_SETTINGS => {
+            if let Some(ctrl) = CONTROLLER.get() {
+                ui::open_settings_window(ctrl.rules().clone(), on_rules_changed);
+            }
+            0
+        }
         WM_COMMAND => {
             let cmd = w_param & 0xFFFF;
             if let Some(ctrl) = CONTROLLER.get() {
+                if cmd >= ID_QUICK_PRESET_BASE && cmd < ID_QUICK_PRESET_BASE + PRESETS.len() {
+                    let preset = &PRESETS[cmd - ID_QUICK_PRESET_BASE];
+                    if ctrl.rules().toggle_preset(preset.id).is_ok() {
+                        on_rules_changed();
+                        ui::refresh_settings_window();
+                    }
+                    return 0;
+                }
                 match cmd {
                     ID_START => {
                         if let Err(e) = ctrl.start() {
@@ -338,6 +446,9 @@ unsafe extern "system" fn wnd_proc(
                             MessageBoxW(hwnd, msg_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
                         }
                         update_tray_tip(hwnd, ctrl);
+                    }
+                    ID_MANAGE => {
+                        ui::open_settings_window(ctrl.rules().clone(), on_rules_changed);
                     }
                     ID_STATUS => {
                         show_status_dialog(hwnd, ctrl);
@@ -361,6 +472,10 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     ID_EXIT => {
+                        let settings_hwnd = ui::current_settings_hwnd();
+                        if settings_hwnd != 0 {
+                            DestroyWindow(settings_hwnd);
+                        }
                         ctrl.stop();
                         let nid = make_nid(hwnd, "");
                         Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -457,6 +572,10 @@ pub fn run_tray() -> Result<(), Box<dyn std::error::Error>> {
             pt: POINT { x: 0, y: 0 },
         };
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            let settings_hwnd = ui::current_settings_hwnd();
+            if settings_hwnd != 0 && IsDialogMessageW(settings_hwnd, &msg) != 0 {
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
