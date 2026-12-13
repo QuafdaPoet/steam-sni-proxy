@@ -7,11 +7,11 @@ mod ui;
 
 use std::net::{SocketAddr, TcpStream};
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream as TokioTcpStream};
@@ -457,7 +457,21 @@ fn run_reg(args: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+static PAC_VERSION_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_pac_url() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let prev = PAC_VERSION_SEQ.load(Ordering::Relaxed);
+    let next = ms.max(prev.saturating_add(1));
+    PAC_VERSION_SEQ.store(next, Ordering::Relaxed);
+    format!("{PAC_URL}?v={next}")
+}
+
 pub fn enable_windows_pac() {
+    let pac_url = next_pac_url();
     run_reg(&[
         "add",
         REG_INTERNET_SETTINGS,
@@ -477,7 +491,7 @@ pub fn enable_windows_pac() {
         "/t",
         "REG_SZ",
         "/d",
-        PAC_URL,
+        &pac_url,
         "/f",
     ]);
     notify_wininet_proxy_change();
@@ -517,6 +531,9 @@ fn cmd_start() {
         let exe = std::env::current_exe().expect("cannot locate current executable");
         Command::new(exe)
             .arg("tray")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
             .spawn()
             .expect("failed to start tray proxy");

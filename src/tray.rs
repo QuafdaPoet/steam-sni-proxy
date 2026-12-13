@@ -4,8 +4,7 @@ use std::sync::OnceLock;
 
 use crate::rules::{PresetKind, PRESETS};
 use crate::{
-    cmd_startup, is_startup_enabled, notify_wininet_proxy_change, ui, ProxyController,
-    LISTEN_ADDR, PAC_URL,
+    cmd_startup, enable_windows_pac, is_startup_enabled, ui, ProxyController, LISTEN_ADDR, PAC_URL,
 };
 
 const WM_NULL: u32 = 0x0000;
@@ -202,7 +201,7 @@ pub fn notify_tray_window(msg: u32) -> bool {
 fn on_rules_changed() {
     if let Some(ctrl) = CONTROLLER.get() {
         if ctrl.is_running() {
-            notify_wininet_proxy_change();
+            enable_windows_pac();
         }
     }
 }
@@ -403,7 +402,7 @@ unsafe extern "system" fn wnd_proc(
             if let Some(ctrl) = CONTROLLER.get() {
                 ctrl.reload_rules();
                 if ctrl.is_running() {
-                    notify_wininet_proxy_change();
+                    enable_windows_pac();
                 }
                 ui::refresh_settings_window();
             }
