@@ -46,11 +46,11 @@ for f in [
         assert r"Software\LabSteamSNIProxy\Internet Settings" in s
         s = s.replace(
             "fn notify() -> io::Result<()> {",
-            'fn notify() -> io::Result<()> { if std::env::var_os("LAB_NOTIFY_FAIL").is_some(){return Err(io::Error::other("injected"))}',
+            'fn notify() -> io::Result<()> { if std::env::var_os("LAB_NOTIFY_FAIL").is_some() || std::path::Path::new("target/lab/fail-notify").exists(){return Err(io::Error::other("injected"))}',
         )
         s = s.replace(
             "tx.write(name, val)?",
-            'tx.write(name,val)?;if std::env::var_os("LAB_WRITE_FAIL").is_some(){return Err(io::Error::other("injected"))}',
+            'tx.write(name,val)?;if std::env::var_os("LAB_WRITE_FAIL").is_some() || std::path::Path::new("target/lab/fail-write").exists(){return Err(io::Error::other("injected"))}',
         )
     (lab / f).write_text(s)
 os.environ["CARGO_TARGET_DIR"] = str((lab / "target").resolve())
@@ -74,7 +74,7 @@ def get(path="/health"):
 
 
 def cmd(*a):
-    return sp.run([exe, *a], timeout=12, capture_output=True).returncode
+    return sp.run([exe, *a], check=False, timeout=12, capture_output=True).returncode
 
 
 def window(name="Tray"):
@@ -126,7 +126,7 @@ def value(name="AutoConfigURL"):
 
 
 def ok(*a):
-    r = sp.run([exe, *a], timeout=12, capture_output=True)
+    r = sp.run([exe, *a], check=False, timeout=12, capture_output=True)
     assert r.returncode == 0, (a, r.stderr)
 
 
@@ -138,28 +138,54 @@ def live():
         "www.riotgames.com",
         "example.com",
     ]:
+        result = sp.run(
+            [
+                "curl.exe",
+                "-q",
+                "--proxy",
+                "http://127.0.0.1:28888",
+                "--noproxy",
+                "",
+                "-IsS",
+                "--max-time",
+                "15",
+                "-o",
+                "NUL",
+                "-w",
+                "%{http_connect} %{http_code} %{time_appconnect} %{time_total}",
+                "https://" + site,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
         print(
             site,
-            sp.run(
-                [
-                    "curl.exe",
-                    "--proxy",
-                    "http://127.0.0.1:28888",
-                    "--noproxy",
-                    "",
-                    "-IsS",
-                    "--max-time",
-                    "15",
-                    "-o",
-                    "NUL",
-                    "-w",
-                    "%{http_connect} %{http_code} %{time_total}",
-                    "https://" + site,
-                ],
-                capture_output=True,
-            ).stdout,
+            "exit",
+            result.returncode,
+            "CONNECT HTTP TLS_s total_s",
+            result.stdout,
+            "stderr",
+            repr(result.stderr),
         )
+        if site == "example.com":
+            assert result.stdout.startswith("403 000 ") and result.returncode != 0
+        elif result.returncode or not result.stdout.startswith("200 2"):
+            print("Live website probe did not return 2xx:", site)
 
+
+journal = "LabSteamSNIProxy.Recovery.v1"
+
+
+def stopped():
+    with socket.socket() as sock:
+        sock.settimeout(1)
+        assert sock.connect_ex(("127.0.0.1", 28888)) != 0
+
+
+for marker in ("fail-notify", "fail-write"):
+    (lab / marker).unlink(missing_ok=True)
 
 assert not window()
 ok("recover")
@@ -169,13 +195,20 @@ for field in ["ProxyEnable", "AutoConfigURL"]:
     except FileNotFoundError:
         pass
 for flag in ["LAB_ICON_FAIL", "LAB_LOOP_FAIL", "LAB_WRITE_FAIL", "LAB_NOTIFY_FAIL"]:
-    r = sp.run([exe, "tray"], env=dict(os.environ, **{flag: "1"}), timeout=8)
+    r = sp.run(
+        [exe, "tray"], check=False, env=dict(os.environ, **{flag: "1"}), timeout=8
+    )
     assert (
         r.returncode != 0
         and value() is None
         and value("ProxyEnable") is None
-        and value("LabSteamSNIProxy.Recovery.v1") is None
+        and (
+            value(journal) is None
+            if flag != "LAB_NOTIFY_FAIL"
+            else value(journal).startswith(b"notify-v1:")
+        )
     ), flag
+assert cmd("recover") == 0 and value(journal) is None
 print("Failure rollback OK")
 rules = exe.parent / "steam-sni-proxy" / "rules.conf"
 if rules.exists():
@@ -193,6 +226,42 @@ try:
     ok("start")
     assert get() == b"steam-sni-proxy/2\n"
     print("stopped tray start OK")
+    # A failed registry transaction leaves the installed record intact.
+    (lab / "fail-write").touch()
+    original = value(journal)
+    assert cmd("stop") != 0 and value(journal) == original and "28888" in value()
+    stopped()
+    assert cmd("restart") != 0
+    stopped()
+    (lab / "fail-write").unlink()
+    ok("recover")
+    assert value() == "before" and value("ProxyEnable") == 1 and value(journal) is None
+    ok("start")
+    # WinINet failed after restoring. Repeated recover must retry only notification,
+    # even after losing the original process and a subsequent external edit.
+    (lab / "fail-notify").touch()
+    assert cmd("exit") != 0 and p.poll() is None
+    stopped()
+    pending = value(journal)
+    assert (
+        value() == "before"
+        and value("ProxyEnable") == 1
+        and pending.startswith(b"notify-v1:")
+    )
+    w.SetValueEx(k, "ProxyEnable", 0, w.REG_DWORD, 0)
+    w.SetValueEx(k, "AutoConfigURL", 0, w.REG_SZ, "external")
+    assert cmd("recover") != 0 and value(journal) == pending
+    p.kill()
+    p.wait()
+    assert cmd("recover") != 0 and value(journal) == pending
+    (lab / "fail-notify").unlink()
+    ok("recover")
+    assert (
+        value(journal) is None and value() == "external" and value("ProxyEnable") == 0
+    )
+    print("Stop/Restart/Exit errors, journal phase and notification retries OK")
+    w.SetValueEx(k, "ProxyEnable", 0, w.REG_DWORD, 1)
+    p = launch()
     assert b"reddit.com" not in get("/proxy.pac")
     ok("config")
     cb = u.GetDlgItem(window("Settings"), 2000)

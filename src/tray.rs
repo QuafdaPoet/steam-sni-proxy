@@ -224,7 +224,7 @@ pub fn request(cmd: usize) -> Result<(), String> {
     } == 0
         || result != ACK as usize
     {
-        return Err("Tray rejected request or timed out; check status and Windows settings".into());
+        return Err("Tray command failed or timed out. Check status and Windows proxy settings. Retry recover if cleanup is pending.".into());
     }
     Ok(())
 }
@@ -373,11 +373,15 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
         }
 
         let start_flags = MF_STRING | if running { MF_GRAYED } else { 0 };
-        let stop_flags = MF_STRING | if running { 0 } else { MF_GRAYED };
+        let stop_flags = MF_STRING;
         let startup_flags = MF_STRING | if startup { MF_CHECKED } else { 0 };
 
         let lbl_start = to_wide("Start");
-        let lbl_stop = to_wide("Stop");
+        let lbl_stop = to_wide(if running {
+            "Stop"
+        } else {
+            "Recover proxy settings"
+        });
         let lbl_restart = to_wide("Restart");
         let lbl_manage = to_wide("Manage Apps && Websites...");
         let lbl_quick = to_wide("Quick Toggle");

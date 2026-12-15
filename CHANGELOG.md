@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.0 development candidate
+## v0.2.0
 
 ### Changes
 
@@ -14,9 +14,11 @@
 - Status includes build identity and PAC ownership. Tray diagnostics separate established and failed connections from local requests.
 - System DNS changes now require an explicit adapter index and support automatic IPv4 DNS restoration. See [recovery and usage](README.md).
 
-### Release checks still open
+### Recovery and limitations
 
-Forced termination cannot immediately restore proxy settings. Earlier versions did not store recovery data. Exit the old tray and verify the Windows proxy panel before upgrading. Network behavior varies, including intermittent Steam TLS failures during testing. Client logins, sleep/resume, a real Explorer restart and the adapter helper require further verification.
+Forced termination cannot immediately restore proxy settings. Earlier versions did not store recovery data. Exit the old tray and verify the Windows proxy panel before upgrading. If cleanup fails, the listener still receives a shutdown request. Retry `recover` to finish restoration or repeat a pending WinINet refresh without replaying registry changes.
+
+An earlier test saw intermittent Steam TLS failures. In a controlled follow-up, v0.1.0 and the candidate each reached the Steam store in all 12 normal-DNS rounds while direct system DNS failed. At the same fixed IP all three paths completed TLS but encountered HTTP 429 rate limiting. These observations cover one network. Native client sign-in, sleep/resume and changing a real adapter remain unverified.
 
 ## v0.1.0
 

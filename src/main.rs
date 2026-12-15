@@ -413,9 +413,16 @@ impl ProxyController {
         Ok(())
     }
     fn stop(&self) -> Result<bool, String> {
-        let changed = pac::restore()?;
-        self.shutdown()?;
-        Ok(changed)
+        // Stop must release the listener even if registry access or refresh
+        // fails. Leave the tray and durable journal available for recovery.
+        match (pac::restore(), self.shutdown()) {
+            (Ok(changed), Ok(())) => Ok(changed),
+            (Err(e), Ok(())) => Err(format!(
+                "Worker stopped. {e}. Check Windows proxy settings and retry recover."
+            )),
+            (Ok(_), Err(e)) => Err(e),
+            (Err(pac), Err(worker)) => Err(format!("{pac}; {worker}")),
+        }
     }
     fn restart(&self) -> Result<(), String> {
         if self.stop()? {
@@ -960,5 +967,43 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::TimedOut
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "30 second loopback load test for release qualification"]
+    async fn sustained_tunnels() {
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 0..32u8 {
+            tasks.spawn(async move {
+                let (mut client, a) = pair().await;
+                let (b, mut upstream) = pair().await;
+                let exchange = async {
+                    let mut received = [0u8; 4096];
+                    for n in 0..300u16 {
+                        let mut payload = [id; 4096];
+                        payload[..2].copy_from_slice(&n.to_be_bytes());
+                        client.write_all(&payload).await.unwrap();
+                        upstream.read_exact(&mut received).await.unwrap();
+                        assert_eq!(received, payload);
+                        upstream.write_all(&received).await.unwrap();
+                        client.read_exact(&mut received).await.unwrap();
+                        assert_eq!(received, payload);
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    client.shutdown().await.unwrap();
+                    upstream.shutdown().await.unwrap();
+                };
+                let (result, _) =
+                    tokio::join!(tunnel(a, b, vec![], Duration::from_secs(5)), exchange);
+                result.unwrap();
+            });
+        }
+        timeout(Duration::from_secs(75), async {
+            while let Some(task) = tasks.join_next().await {
+                task.unwrap()
+            }
+        })
+        .await
+        .unwrap();
     }
 }

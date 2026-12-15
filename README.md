@@ -2,7 +2,7 @@
 
 This Rust utility runs a local HTTPS CONNECT proxy at `127.0.0.1:18888`. Its native Win32 tray and proxy share one process. No VPN, driver, certificate installation or administrator rights are needed for normal use. The proxy splits the beginning of a TLS handshake into separate writes. It cannot guarantee connectivity on every network.
 
-[Published releases](https://github.com/QuafdaPoet/steam-sni-proxy/releases) may predate this development branch. See [the changelog](CHANGELOG.md) before upgrading.
+Download the Windows x64 executable or ZIP from [GitHub Releases](https://github.com/QuafdaPoet/steam-sni-proxy/releases). See [the changelog](CHANGELOG.md) before upgrading.
 
 ## Getting started
 
@@ -23,6 +23,8 @@ The resolver sends unencrypted A and AAAA requests to Google Public DNS at 8.8.8
 ## Recovery
 
 Windows registry transactions save the previous AutoConfigURL and ProxyEnable values, including absent values, together with the new settings. Stop and Exit restore each value only if it still matches what the utility installed. External changes to identical bytes are indistinguishable. The recovery entry is stored under the current user's Internet Settings key as `SteamSNIProxy.Recovery.v1`.
+
+If registry restoration or WinINet refresh fails, Stop still requests bounded worker shutdown and reports failure. Restart cancels startup and Exit keeps the tray available for recovery. A failed registry write can leave the local URL installed while the listener is stopped. Retry **Recover proxy settings** in the tray or run `steam-sni-proxy.exe recover`. After registry restoration commits, recovery retries the WinINet notification without rewriting your settings. The journal clears only after notification succeeds.
 
 **Forced termination or a power loss can leave Windows pointing at an unavailable listener.** No external watchdog runs. Use `steam-sni-proxy.exe recover` as the same Windows user, or relaunch to recover before starting. If the previous owner detected an external edit, check the Windows proxy panel before restarting. When recovery fails, record your proxy settings and check for the local script URL before disabling it manually. Keep the recovery entry until restoration succeeds. Changes made before this version cannot be reconstructed.
 
@@ -56,11 +58,14 @@ Use stable x64 MSVC Rust on Windows with Visual Studio C++ build tools.
 cargo fmt --all -- --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+cargo test --locked sustained_tunnels -- --ignored
 cargo build --release --locked
 python scripts/windows-smoke.py
 python scripts/package.py
 ```
 
-The interactive smoke test requires Node.js and Python 3.11+. It builds a test copy under `target/lab` with a dedicated HKCU test key, window classes, port 28888 and isolated rules. It injects initialization failures and kills only test children. Set `LIVE=1` for optional website probes. A real Explorer restart, sleep/resume and an unmodified release binary on a disposable Windows profile remain manual release checks.
+The interactive smoke test requires Node.js and Python 3.11+. It builds a test copy under `target/lab` with a dedicated HKCU test key, window classes, port 28888 and isolated rules. It injects initialization failures and kills only test children. Set `LIVE=1` for optional website probes. The release branch also checks the packaged binary on a disposable hosted VM. Interactive tray and Explorer tests require a shell session. Never run `scripts/ci-tray.py` on a workstation.
+
+For optional live comparisons, run `python scripts/steam-qualification.py` from a clean checkout with the v0.1.0 tag and both versions' crates cached. It builds instrumented foreground copies, compares independent DNS paths and repeats with a fixed Steam IP. The JSONL under `target/steam-comparison` records DNS, upstream TCP peer, CONNECT response, Schannel timings, HTTP status, stderr and exit code. Proxy TCP timing measures loopback. A non-200 result returns nonzero and 429 stops further probes. A website response does not verify Steam client sign-in.
 
 Packaging requires a clean checkout. CI builds and verifies the GUI PE32+ x64 binary and ZIP, embeds the Git commit, and creates SHA256SUMS.txt under `target/dist/<commit>`. The archive uses fixed timestamps. Toolchain differences may change binary hashes. Compare downloads with `Get-FileHash -Algorithm SHA256`. Measure private bytes and working set separately with `Get-Process steam-sni-proxy | Select-Object Id,PrivateMemorySize64,WorkingSet64,CPU`. Working set can shrink after tray dialogs close.

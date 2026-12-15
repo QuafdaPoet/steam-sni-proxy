@@ -121,10 +121,10 @@ impl Transaction {
     fn current(&self) -> io::Result<Pair> {
         Ok([self.read(FIELDS[0])?, self.read(FIELDS[1])?])
     }
-    fn journal(&self) -> io::Result<Option<(Pair, Pair)>> {
+    fn journal(&self) -> io::Result<Option<Journal>> {
         match self.read(JOURNAL)? {
             None => Ok(None),
-            Some((REG_BINARY, b)) => decode(&b)
+            Some((REG_BINARY, b)) => parse_journal(&b)
                 .map(Some)
                 .ok_or_else(|| io::Error::other("corrupt recovery data")),
             _ => Err(io::Error::other("invalid recovery type")),
@@ -167,6 +167,37 @@ fn decode(mut b: &[u8]) -> Option<(Pair, Pair)> {
     let [a, d, x, y] = vals;
     b.is_empty().then_some(([a, d], [x, y]))
 }
+
+// Existing v1 journals remain readable. Once the registry is restored the
+// durable record changes phase. Never replay writes on a notification retry.
+#[derive(Debug, PartialEq)]
+enum Journal {
+    Installed(Pair, Pair),
+    Notify { target: Pair, changed: bool },
+}
+const PENDING: &[u8] = b"notify-v1:";
+fn pending(target: &Pair, changed: bool) -> Value {
+    let mut bytes = PENDING.to_vec();
+    bytes.push(u8::from(changed));
+    bytes.extend(encode(target, &[None, None])?.1);
+    Some((REG_BINARY, bytes))
+}
+fn parse_journal(bytes: &[u8]) -> Option<Journal> {
+    if let Some(rest) = bytes.strip_prefix(PENDING) {
+        let (&flag, data) = rest.split_first()?;
+        let (target, unused) = decode(data)?;
+        if flag > 1 || unused != [None, None] {
+            return None;
+        }
+        Some(Journal::Notify {
+            target,
+            changed: flag == 1,
+        })
+    } else {
+        let (old, expected) = decode(bytes)?;
+        Some(Journal::Installed(old, expected))
+    }
+}
 fn notify() -> io::Result<()> {
     for flag in [INTERNET_OPTION_SETTINGS_CHANGED, INTERNET_OPTION_REFRESH] {
         if unsafe { InternetSetOptionW(null_mut(), flag, null(), 0) } == 0 {
@@ -179,7 +210,8 @@ pub fn status() -> io::Result<&'static str> {
     let tx = Transaction::open()?;
     let current = tx.current()?;
     Ok(match tx.journal()? {
-        Some((_, expected)) if current == expected => "installed and owned",
+        Some(Journal::Notify { .. }) => "registry restored; WinINet notification pending",
+        Some(Journal::Installed(_, expected)) if current == expected => "installed and owned",
         Some(_) => "external edit detected; recovery pending",
         None if current[0].is_some() => "configured outside this instance",
         None => "not installed",
@@ -188,8 +220,8 @@ pub fn status() -> io::Result<&'static str> {
 pub fn owned() -> io::Result<bool> {
     let tx = Transaction::open()?;
     Ok(match tx.journal()? {
-        Some((_, expected)) => tx.current()? == expected,
-        None => false,
+        Some(Journal::Installed(_, expected)) => tx.current()? == expected,
+        _ => false,
     })
 }
 pub fn install(refresh: bool) -> Result<(), String> {
@@ -198,7 +230,7 @@ pub fn install(refresh: bool) -> Result<(), String> {
         let current = tx.current()?;
         let old = match tx.journal()? {
             None if !refresh => current,
-            Some((old, expected)) if refresh && expected == current => old,
+            Some(Journal::Installed(old, expected)) if refresh && expected == current => old,
             _ => {
                 return Err(io::Error::other(
                     "proxy ownership changed; stop and check Windows settings",
@@ -236,18 +268,37 @@ fn restored(mut current: Pair, old: Pair, expected: Pair) -> Pair {
 pub fn restore() -> Result<bool, String> {
     fn run() -> io::Result<bool> {
         let tx = Transaction::open()?;
-        let Some((old, expected)) = tx.journal()? else {
-            return Ok(false);
+        let (target, changed) = match tx.journal()? {
+            None => return Ok(false),
+            Some(Journal::Installed(old, expected)) => {
+                let now = tx.current()?;
+                let changed = now != expected;
+                let target = restored(now, old, expected);
+                for (name, val) in FIELDS.iter().zip(&target) {
+                    tx.write(name, val)?
+                }
+                tx.write(JOURNAL, &pending(&target, changed))?;
+                tx.commit()?;
+                (target, changed)
+            }
+            Some(Journal::Notify { target, changed }) => {
+                drop(tx);
+                (target, changed)
+            }
         };
-        let now = tx.current()?;
-        let changed = now != expected;
-        let target = restored(now, old, expected);
-        for (name, val) in FIELDS.iter().zip(&target) {
-            tx.write(name, val)?
+        // WinINet can pump messages. Don't hold a registry transaction here.
+        notify().map_err(|e| {
+            io::Error::other(format!("WinINet refresh pending ({e}); retry recover"))
+        })?;
+        let cleanup = Transaction::open()?;
+        if cleanup.read(JOURNAL)? != pending(&target, changed) {
+            return Err(io::Error::other(
+                "recovery journal changed during notification",
+            ));
         }
-        tx.write(JOURNAL, &None)?;
-        tx.commit()?;
-        notify()?;
+        let changed = changed || cleanup.current()? != target;
+        cleanup.write(JOURNAL, &None)?;
+        cleanup.commit()?;
         Ok(changed)
     }
     run().map_err(|e| format!("PAC recovery: {e}"))
@@ -256,6 +307,28 @@ pub fn restore() -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_state_cannot_be_read_as_an_install() {
+        let pair = desired("external");
+        for changed in [true, false] {
+            let (_, b) = pending(&pair, changed).unwrap();
+            assert_eq!(
+                parse_journal(&b),
+                Some(Journal::Notify {
+                    target: pair.clone(),
+                    changed
+                })
+            );
+            for n in 0..b.len() {
+                assert!(parse_journal(&b[..n]).is_none())
+            }
+        }
+        let (_, legacy) = encode(&pair, &pair).unwrap();
+        assert!(matches!(
+            parse_journal(&legacy),
+            Some(Journal::Installed(..))
+        ));
+    }
     #[test]
     fn recovery_preserves_absence_types_and_external_edits() {
         let old = [None, Some((REG_BINARY, vec![]))];

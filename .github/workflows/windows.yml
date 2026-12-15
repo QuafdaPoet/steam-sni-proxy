@@ -14,9 +14,13 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - run: cargo test --locked sustained_tunnels -- --ignored
       - run: cargo build --release --locked
       - run: python scripts/package.py
       - run: python scripts/ci-smoke.py
+      - name: Verify tray and restart Explorer on disposable release VM
+        if: runner.environment == 'github-hosted' && github.ref == 'refs/heads/codex/v0.2.0-hardening'
+        run: python scripts/ci-tray.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
