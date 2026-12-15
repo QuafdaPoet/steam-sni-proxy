@@ -144,64 +144,29 @@ pub fn normalize_domain(input: &str) -> Option<String> {
         return None;
     }
 
-    if let Some(rest) = s.strip_prefix("https://") {
-        s = rest.to_string();
-    } else if let Some(rest) = s.strip_prefix("http://") {
-        s = rest.to_string();
-    } else if let Some((_, rest)) = s.split_once("://") {
-        s = rest.to_string();
+    if let Some((scheme, rest)) = s.split_once("://") {
+        if !matches!(scheme, "http" | "https") {
+            return None;
+        }
+        s = rest.to_owned();
     }
 
     if let Some(idx) = s.find(['/', '?', '#']) {
         s.truncate(idx);
     }
-    if let Some((_, host_part)) = s.rsplit_once('@') {
-        s = host_part.to_string();
-    }
-    if let Some((host_part, _port)) = s.rsplit_once(':') {
-        s = host_part.to_string();
-    }
-
-    let mut trimmed = s.as_str().trim();
-    while let Some(rest) = trimmed.strip_prefix("*.") {
-        trimmed = rest;
-    }
-    trimmed = trimmed.trim_matches('.');
-    if let Some(rest) = trimmed.strip_prefix("www.") {
-        if rest.contains('.') {
-            trimmed = rest;
-        }
-    }
-
-    if trimmed.is_empty()
-        || trimmed.len() > 253
-        || trimmed == "localhost"
-        || !trimmed.contains('.')
-    {
-        return None;
-    }
-
-    // Reject bare IPv4 addresses or invalid domain labels.
-    if trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return None;
-    }
-
-    for label in trimmed.split('.') {
-        if label.is_empty() || label.len() > 63 {
+    if let Some((host, port)) = s.rsplit_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().ok()? == 0 {
             return None;
         }
-        if label.starts_with('-') || label.ends_with('-') {
-            return None;
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
-            return None;
-        }
+        s = host.to_owned();
     }
-
-    Some(trimmed.to_string())
+    let h = hostname(s.strip_prefix("*.").unwrap_or(&s))?;
+    Some(
+        h.strip_prefix("www.")
+            .filter(|d| d.contains('.'))
+            .unwrap_or(&h)
+            .to_string(),
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,36 +193,36 @@ impl RulesConfig {
         self.enabled_presets.iter().any(|p| p == id)
     }
 
-    pub fn parse(content: &str) -> Self {
+    pub fn parse(content: &str) -> Result<Self, String> {
         let mut enabled_presets = Vec::new();
         let mut custom_domains = Vec::new();
         let mut seen_presets = HashSet::new();
         let mut seen_domains = HashSet::new();
 
-        for raw_line in content.lines() {
+        for (i, raw_line) in content.lines().enumerate() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
+            let bad = || format!("Invalid rules.conf line {}", i + 1);
             if let Some(val) = line.strip_prefix("preset=") {
-                if let Some(preset) = find_preset(val) {
-                    if seen_presets.insert(preset.id) {
-                        enabled_presets.push(preset.id.to_string());
-                    }
+                let p = find_preset(val).ok_or_else(bad)?;
+                if seen_presets.insert(p.id) {
+                    enabled_presets.push(p.id.into());
                 }
             } else if let Some(val) = line.strip_prefix("domain=") {
-                if let Some(dom) = normalize_domain(val) {
-                    if seen_domains.insert(dom.clone()) {
-                        custom_domains.push(dom);
-                    }
+                let d = normalize_domain(val).ok_or_else(bad)?;
+                if seen_domains.insert(d.clone()) {
+                    custom_domains.push(d);
                 }
+            } else {
+                return Err(bad());
             }
         }
-
-        Self {
+        Ok(Self {
             enabled_presets,
             custom_domains,
-        }
+        })
     }
 
     pub fn serialize(&self) -> String {
@@ -284,7 +249,7 @@ pub fn config_path() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let portable = dir.join("rules.conf");
-            if portable.exists() {
+            if portable.try_exists().unwrap_or(true) {
                 return portable;
             }
         }
@@ -348,11 +313,13 @@ impl RulesSnapshot {
     }
 
     pub fn is_allowed_host(&self, host: &str) -> bool {
-        let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let Some(h) = hostname(host) else {
+            return false;
+        };
         if h.is_empty() {
             return false;
         }
-        if self.exact.iter().any(|exact| h == *exact) {
+        if self.exact.contains(&h) {
             return true;
         }
         self.suffixes.iter().any(|suffix| {
@@ -384,113 +351,136 @@ fn build_pac_body(suffixes: &[String], exact: &[String]) -> String {
     }
 
     format!(
-        "function FindProxyForURL(url, host) {{\n  host = host.toLowerCase();\n  if (\n{}\n  ) {{\n    return \"PROXY 127.0.0.1:18888\";\n  }}\n  return \"DIRECT\";\n}}\n",
+        "function FindProxyForURL(url, host) {{\n  if (url.substring(0,6).toLowerCase() !== \"https:\") return \"DIRECT\";\n  host = host.toLowerCase().replace(/\\.$/, \"\");\n  if(host.length > 253 || !/^[a-z0-9.-]+$/.test(host) || /(^|\\.)(-|\\.|$)|-(\\.|$)|[a-z0-9-]{{64}}/.test(host)) return \"DIRECT\";\n  if (\n{}\n  ) {{\n    return \"PROXY 127.0.0.1:18888\";\n  }}\n  return \"DIRECT\";\n}}\n",
         conds.join(" ||\n")
     )
 }
 
-#[derive(Clone)]
-pub struct RulesStore {
-    inner: Arc<RwLock<Arc<RulesSnapshot>>>,
-}
-
-impl RulesStore {
-    pub fn load() -> Self {
-        let cfg = load_config_from_disk();
-        Self {
-            inner: Arc::new(RwLock::new(Arc::new(RulesSnapshot::from_config(cfg)))),
+pub fn hostname(raw: &str) -> Option<String> {
+    let h = raw.strip_suffix('.').unwrap_or(raw);
+    if h.len() > 253 || !h.contains('.') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    for l in h.split('.') {
+        if l.is_empty()
+            || l.len() > 63
+            || l.starts_with('-')
+            || l.ends_with('-')
+            || !l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
         }
     }
+    Some(h.to_ascii_lowercase())
+}
 
-    pub fn reload(&self) {
-        let cfg = load_config_from_disk();
-        let snap = Arc::new(RulesSnapshot::from_config(cfg));
-        *self.inner.write().unwrap() = snap;
+#[derive(Clone)]
+pub struct RulesStore {
+    path: PathBuf,
+    inner: Arc<RwLock<Arc<RulesSnapshot>>>,
+}
+fn read(path: &std::path::Path) -> Result<RulesConfig, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => RulesConfig::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RulesConfig::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
-
+}
+impl RulesStore {
+    pub fn load() -> Result<Self, String> {
+        Self::at(config_path())
+    }
+    pub(crate) fn at(path: PathBuf) -> Result<Self, String> {
+        let cfg = read(&path)?;
+        Ok(Self {
+            path,
+            inner: Arc::new(RwLock::new(Arc::new(RulesSnapshot::from_config(cfg)))),
+        })
+    }
+    pub fn reload(&self) -> Result<(), String> {
+        let mut guard = self.inner.write().unwrap();
+        *guard = Arc::new(RulesSnapshot::from_config(read(&self.path)?));
+        Ok(())
+    }
     pub fn snapshot(&self) -> Arc<RulesSnapshot> {
         self.inner.read().unwrap().clone()
     }
-
-    pub fn is_allowed_host(&self, host: &str) -> bool {
-        self.snapshot().is_allowed_host(host)
+    fn edit<T>(&self, f: impl FnOnce(&mut RulesConfig) -> T) -> Result<T, String> {
+        use std::io::Write;
+        let mut guard = self.inner.write().unwrap();
+        let path = &self.path;
+        let err = |e: std::io::Error| format!("{}: {e}", path.display());
+        fs::create_dir_all(path.parent().unwrap()).map_err(err)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .map_err(err)?;
+        let start = std::time::Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if start.elapsed().as_secs() < 2 => {
+                    std::thread::sleep(std::time::Duration::from_millis(10))
+                }
+                Err(e) => return Err(format!("Rules lock: {e}")),
+            }
+        }
+        let mut cfg = read(path)?;
+        let result = f(&mut cfg);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = path.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
+        let mut out = fs::File::create_new(&tmp).map_err(err)?;
+        let write = out
+            .write_all(cfg.serialize().as_bytes())
+            .and_then(|_| out.sync_all());
+        drop(out);
+        if let Err(e) = write.and_then(|_| fs::rename(&tmp, path)) {
+            let _ = fs::remove_file(tmp);
+            return Err(err(e));
+        }
+        *guard = Arc::new(RulesSnapshot::from_config(cfg));
+        Ok(result)
     }
-
-    pub fn pac_body(&self) -> String {
-        self.snapshot().pac_body().to_string()
+    fn preset(&self, id: &str, value: Option<bool>) -> Result<bool, String> {
+        let id = find_preset(id).ok_or("Unknown preset")?.id;
+        self.edit(|cfg| {
+            let enabled = value.unwrap_or_else(|| !cfg.is_preset_enabled(id));
+            cfg.enabled_presets.retain(|p| p != id);
+            if enabled {
+                cfg.enabled_presets.push(id.into())
+            }
+            enabled
+        })
     }
-
     pub fn set_preset(&self, id: &str, enabled: bool) -> Result<bool, String> {
-        let Some(preset) = find_preset(id) else {
-            return Err(format!("Unknown preset '{id}'"));
-        };
-        let mut cfg = self.snapshot().config.clone();
-        let currently = cfg.is_preset_enabled(preset.id);
-        if currently == enabled {
-            return Ok(enabled);
-        }
-        if enabled {
-            cfg.enabled_presets.push(preset.id.to_string());
-        } else {
-            cfg.enabled_presets.retain(|p| p != preset.id);
-        }
-        save_config_to_disk(&cfg)?;
-        *self.inner.write().unwrap() = Arc::new(RulesSnapshot::from_config(cfg));
-        Ok(enabled)
+        self.preset(id, Some(enabled))
     }
-
     pub fn toggle_preset(&self, id: &str) -> Result<bool, String> {
-        let Some(preset) = find_preset(id) else {
-            return Err(format!("Unknown preset '{id}'"));
-        };
-        let enabled = !self.snapshot().config.is_preset_enabled(preset.id);
-        self.set_preset(preset.id, enabled)
+        self.preset(id, None)
     }
-
     pub fn add_custom_domain(&self, raw: &str) -> Result<String, String> {
-        let Some(dom) = normalize_domain(raw) else {
-            return Err("Invalid domain (example: reddit.com or sub.example.org)".to_string());
-        };
-        let mut cfg = self.snapshot().config.clone();
-        if cfg.custom_domains.iter().any(|d| d == &dom) {
-            return Ok(dom);
-        }
-        cfg.custom_domains.push(dom.clone());
-        save_config_to_disk(&cfg)?;
-        *self.inner.write().unwrap() = Arc::new(RulesSnapshot::from_config(cfg));
-        Ok(dom)
+        let dom = normalize_domain(raw).ok_or("Invalid domain")?;
+        self.edit(|cfg| {
+            if !cfg.custom_domains.contains(&dom) {
+                cfg.custom_domains.push(dom.clone())
+            }
+            dom
+        })
     }
-
     pub fn remove_custom_domain(&self, raw: &str) -> Result<bool, String> {
-        let needle = normalize_domain(raw).unwrap_or_else(|| raw.trim().to_ascii_lowercase());
-        let mut cfg = self.snapshot().config.clone();
-        let before = cfg.custom_domains.len();
-        cfg.custom_domains.retain(|d| d != &needle);
-        if cfg.custom_domains.len() == before {
-            return Ok(false);
-        }
-        save_config_to_disk(&cfg)?;
-        *self.inner.write().unwrap() = Arc::new(RulesSnapshot::from_config(cfg));
-        Ok(true)
+        let dom = normalize_domain(raw).ok_or("Invalid domain")?;
+        self.edit(|cfg| {
+            let len = cfg.custom_domains.len();
+            cfg.custom_domains.retain(|d| d != &dom);
+            len != cfg.custom_domains.len()
+        })
     }
-}
-
-fn load_config_from_disk() -> RulesConfig {
-    let path = config_path();
-    match fs::read_to_string(&path) {
-        Ok(content) => RulesConfig::parse(&content),
-        Err(_) => RulesConfig::default(),
-    }
-}
-
-fn save_config_to_disk(cfg: &RulesConfig) -> Result<(), String> {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::write(&path, cfg.serialize()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -511,6 +501,15 @@ mod tests {
             normalize_domain("sub.site.co.uk"),
             Some("sub.site.co.uk".to_string())
         );
+        for invalid in [
+            "foo.org:0",
+            "foo.org:bad",
+            "foo.org..",
+            "user@example.org",
+            "*.local",
+        ] {
+            assert_eq!(normalize_domain(invalid), None);
+        }
         assert_eq!(normalize_domain("localhost"), None);
         assert_eq!(normalize_domain("127.0.0.1"), None);
         assert_eq!(normalize_domain("not a domain"), None);
@@ -549,7 +548,32 @@ mod tests {
             custom_domains: vec!["bbc.com".to_string()],
         };
         let text = cfg.serialize();
-        let parsed = RulesConfig::parse(&text);
+        let parsed = RulesConfig::parse(&text).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn concurrent_edits_and_interrupted_write() {
+        let dir = std::env::temp_dir().join(format!("rules-test-{}", std::process::id()));
+        let path = dir.join("rules.conf");
+        let a = RulesStore::at(path.clone()).unwrap();
+        let b = RulesStore::at(path.clone()).unwrap();
+        assert!(a.snapshot().config.is_preset_enabled("steam"));
+        let t = std::thread::spawn(move || a.add_custom_domain("one.org").unwrap());
+        b.add_custom_domain("two.org").unwrap();
+        t.join().unwrap();
+        fs::write(path.with_extension("tmp"), "broken").unwrap();
+        b.reload().unwrap();
+        assert_eq!(b.snapshot().config.custom_domains.len(), 2);
+        fs::write(&path, "invalid").unwrap();
+        assert!(b.toggle_preset("steam").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid");
+        fs::write(&path, "").unwrap();
+        b.reload().unwrap();
+        assert!(b.snapshot().config.enabled_presets.is_empty());
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(b.reload().is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,19 +1,25 @@
+#![allow(clippy::upper_case_acronyms)]
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
 use crate::rules::{PresetKind, PRESETS};
-use crate::{
-    cmd_startup, enable_windows_pac, is_startup_enabled, ui, ProxyController, LISTEN_ADDR, PAC_URL,
-};
+use crate::{cmd_startup, is_startup_enabled, pac, ui, ProxyController, LISTEN_ADDR, PAC_URL};
 
 const WM_NULL: u32 = 0x0000;
 const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_USER: u32 = 0x0400;
 const WM_TRAYICON: u32 = WM_USER + 1;
-pub const WM_RELOAD_RULES: u32 = WM_USER + 2;
-pub const WM_OPEN_SETTINGS: u32 = WM_USER + 3;
+const IPC: u32 = 0x8000 + 42;
+pub const START: usize = 1;
+pub const STOP: usize = 2;
+pub const RESTART: usize = 3;
+pub const EXIT: usize = 4;
+pub const OPEN: usize = 5;
+pub const RELOAD: usize = 6;
+const ACK: isize = 0x53535032;
+static TASKBAR: OnceLock<u32> = OnceLock::new();
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_RBUTTONUP: u32 = 0x0205;
 
@@ -140,7 +146,12 @@ extern "system" {
     ) -> isize;
     fn DestroyWindow(h_wnd: isize) -> i32;
     fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
-    fn GetMessageW(lp_msg: *mut MSG, h_wnd: isize, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+    fn GetMessageW(
+        lp_msg: *mut MSG,
+        h_wnd: isize,
+        w_msg_filter_min: u32,
+        w_msg_filter_max: u32,
+    ) -> i32;
     fn TranslateMessage(lp_msg: *const MSG) -> i32;
     fn DispatchMessageW(lp_msg: *const MSG) -> isize;
     fn PostQuitMessage(n_exit_code: i32);
@@ -149,7 +160,12 @@ extern "system" {
     fn IsDialogMessageW(h_dlg: isize, lp_msg: *const MSG) -> i32;
     fn LoadIconW(h_instance: isize, lp_icon_name: *const u16) -> isize;
     fn CreatePopupMenu() -> isize;
-    fn AppendMenuW(h_menu: isize, u_flags: u32, u_id_new_item: usize, lp_new_item: *const u16) -> i32;
+    fn AppendMenuW(
+        h_menu: isize,
+        u_flags: u32,
+        u_id_new_item: usize,
+        lp_new_item: *const u16,
+    ) -> i32;
     fn TrackPopupMenu(
         h_menu: isize,
         u_flags: u32,
@@ -168,16 +184,10 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NOTIFYICONDATAW) -> i32;
-    fn ShellExecuteW(
-        hwnd: isize,
-        lp_operation: *const u16,
-        lp_file: *const u16,
-        lp_parameters: *const u16,
-        lp_directory: *const u16,
-        n_show_cmd: i32,
-    ) -> isize;
 }
 
+// Synchronous shell and WinINet calls may dispatch nested window messages.
+thread_local! {static BUSY:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};}
 static CONTROLLER: OnceLock<ProxyController> = OnceLock::new();
 
 pub(crate) fn trim_working_set() {
@@ -186,26 +196,125 @@ pub(crate) fn trim_working_set() {
     }
 }
 
-pub fn notify_tray_window(msg: u32) -> bool {
-    let class_name = to_wide("SteamSNIProxyTrayWindow");
+fn window() -> isize {
+    unsafe { FindWindowW(to_wide("SteamSNIProxyTrayWindow").as_ptr(), null()) }
+}
+pub fn present() -> bool {
+    window() != 0
+}
+pub fn request(cmd: usize) -> Result<(), String> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    };
+    let hwnd = window();
+    if hwnd == 0 {
+        return Err("Tray not found".into());
+    }
+    let mut result = 0;
+    if unsafe {
+        SendMessageTimeoutW(
+            hwnd as _,
+            IPC,
+            cmd,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            10000,
+            &mut result,
+        )
+    } == 0
+        || result != ACK as usize
+    {
+        return Err("Tray rejected request or timed out; check status and Windows settings".into());
+    }
+    Ok(())
+}
+pub struct Instance(isize);
+pub fn foreground_instance() -> Result<Instance, String> {
+    let guard = acquire()?.ok_or("Tray or foreground instance already active")?;
+    if pac::restore()? {
+        return Err("External proxy edit preserved".into());
+    }
+    Ok(guard)
+}
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+fn acquire() -> Result<Option<Instance>, String> {
+    let name = to_wide("Local\\SteamSNIProxyTrayMutex");
+    let mutex = unsafe { CreateMutexW(null_mut(), 0, name.as_ptr()) };
+    if mutex == 0 {
+        return Err("CreateMutexW failed".into());
+    }
+    let instance = Instance(mutex);
+    Ok(if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        None
+    } else {
+        Some(instance)
+    })
+}
+pub fn recover_idle() -> Result<(), String> {
+    let _instance = acquire()?.ok_or("tray busy")?;
+    pac::restore().map(|_| ())
+}
+pub fn error(hwnd: isize, e: &str) {
     unsafe {
-        let hwnd = FindWindowW(class_name.as_ptr(), null());
-        if hwnd != 0 {
-            PostMessageW(hwnd, msg, 0, 0);
-            return true;
-        }
+        MessageBoxW(
+            hwnd,
+            to_wide(e).as_ptr(),
+            to_wide("Steam SNI Proxy").as_ptr(),
+            MB_ICONERROR,
+        );
     }
-    false
 }
-
+fn refresh() -> Result<(), String> {
+    if CONTROLLER.get().is_some_and(ProxyController::is_running) {
+        pac::install(true)?
+    }
+    Ok(())
+}
 fn on_rules_changed() {
-    if let Some(ctrl) = CONTROLLER.get() {
-        if ctrl.is_running() {
-            enable_windows_pac();
-        }
+    if let Err(e) = refresh() {
+        error(ui::current_settings_hwnd(), &e)
     }
 }
-
+fn dispatch(hwnd: isize, c: &ProxyController, cmd: usize) -> Result<(), String> {
+    if BUSY.replace(true) {
+        return Err("Tray busy".into());
+    }
+    let result = dispatch_inner(hwnd, c, cmd);
+    BUSY.set(false);
+    result
+}
+fn dispatch_inner(hwnd: isize, c: &ProxyController, cmd: usize) -> Result<(), String> {
+    match cmd {
+        START => c.start()?,
+        STOP | EXIT => {
+            c.stop()?;
+            if cmd == EXIT {
+                unsafe { PostQuitMessage(0) }
+            }
+        }
+        RESTART => c.restart()?,
+        OPEN => {
+            ui::open_settings_window(c.rules().clone(), on_rules_changed);
+            if ui::current_settings_hwnd() == 0 {
+                return Err("Settings creation failed".into());
+            }
+        }
+        RELOAD => {
+            c.rules().reload()?;
+            ui::refresh_settings_window();
+            refresh()?
+        }
+        _ => return Err("Invalid command".into()),
+    }
+    update_tray_tip(hwnd, c);
+    Ok(())
+}
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -274,7 +383,7 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
         let lbl_quick = to_wide("Quick Toggle");
         let lbl_status = to_wide("Status...");
         let lbl_startup = to_wide("Launch at Startup");
-        let lbl_set_dns = to_wide("Apply Google DNS (Admin)...");
+        let lbl_set_dns = to_wide("Google DNS instructions...");
         let lbl_exit = to_wide("Exit");
 
         AppendMenuW(hmenu, start_flags, ID_START, lbl_start.as_ptr());
@@ -314,7 +423,12 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
                 let lbl = to_wide(preset.label);
                 AppendMenuW(hsub, flags, ID_QUICK_PRESET_BASE + idx, lbl.as_ptr());
             }
-            AppendMenuW(hmenu, MF_STRING | MF_POPUP, hsub as usize, lbl_quick.as_ptr());
+            AppendMenuW(
+                hmenu,
+                MF_STRING | MF_POPUP,
+                hsub as usize,
+                lbl_quick.as_ptr(),
+            );
         }
 
         AppendMenuW(hmenu, MF_STRING, ID_STATUS, lbl_status.as_ptr());
@@ -344,9 +458,12 @@ fn show_context_menu(hwnd: isize, ctrl: &ProxyController) {
 
 fn show_status_dialog(hwnd: isize, ctrl: &ProxyController) {
     let running = ctrl.is_running();
-    let pac_active = crate::is_pac_enabled();
+    let pac_active = pac::owned().unwrap_or(false);
     let startup = is_startup_enabled();
-    let (active, total) = ctrl.stats();
+    let active = crate::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+    let total = crate::SUCCESS.load(std::sync::atomic::Ordering::Relaxed);
+    let failed = crate::FAIL.load(std::sync::atomic::Ordering::Relaxed);
+    let errors = crate::ERRORS.lock().unwrap().clone();
     let snap = ctrl.rules().snapshot();
 
     let mut active_labels: Vec<&str> = PRESETS
@@ -362,28 +479,28 @@ fn show_status_dialog(hwnd: isize, ctrl: &ProxyController) {
     };
 
     let body = format!(
-        "Proxy ({LISTEN_ADDR}): {}\nWindows PAC ({PAC_URL}): {}\nLaunch at Startup: {}\nEnabled Presets: {}\nCustom Domains: {}\nActive Tunnels: {active}\nTotal Connections: {total}",
+        "Proxy ({LISTEN_ADDR}): {}\nWindows PAC ({PAC_URL}): {}\nLaunch at Startup: {}\nEnabled Presets: {}\nCustom Domains: {}\nActive Tunnels: {active}\nEstablished: {total}   Failed: {failed}\nGoogle DNS A/AAAA (UDP/TCP)\nRecent errors: {errors:?}\n{}\nv{} {}",
         if running { "RUNNING" } else { "STOPPED" },
         if pac_active { "ENABLED" } else { "DISABLED" },
         if startup { "ENABLED" } else { "DISABLED" },
         preset_summary,
-        snap.config.custom_domains.len(),
+        snap.config.custom_domains.len(),crate::rules::config_path().display(),env!("CARGO_PKG_VERSION"),env!("BUILD_SHA"),
     );
 
     let title_w = to_wide("Steam SNI Proxy Status");
     let body_w = to_wide(&body);
     unsafe {
-        MessageBoxW(hwnd, body_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONINFORMATION);
+        MessageBoxW(
+            hwnd,
+            body_w.as_ptr(),
+            title_w.as_ptr(),
+            MB_OK | MB_ICONINFORMATION,
+        );
     }
     trim_working_set();
 }
 
-unsafe extern "system" fn wnd_proc(
-    hwnd: isize,
-    msg: u32,
-    w_param: usize,
-    l_param: isize,
-) -> isize {
+unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize {
     match msg {
         WM_TRAYICON => {
             let event = (l_param as u32) & 0xFFFF;
@@ -398,19 +515,23 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
-        WM_RELOAD_RULES => {
+
+        IPC => {
             if let Some(ctrl) = CONTROLLER.get() {
-                ctrl.reload_rules();
-                if ctrl.is_running() {
-                    enable_windows_pac();
+                if dispatch(hwnd, ctrl, w_param).is_ok() {
+                    return ACK;
                 }
-                ui::refresh_settings_window();
+                crate::log_error("tray command failed");
+                update_tray_tip(hwnd, ctrl)
             }
             0
         }
-        WM_OPEN_SETTINGS => {
+        m if TASKBAR.get() == Some(&m) => {
             if let Some(ctrl) = CONTROLLER.get() {
-                ui::open_settings_window(ctrl.rules().clone(), on_rules_changed);
+                if Shell_NotifyIconW(NIM_ADD, &make_nid(hwnd, "Steam SNI Proxy")) == 0 {
+                    crate::log_error("tray icon recovery failed")
+                }
+                update_tray_tip(hwnd, ctrl)
             }
             0
         }
@@ -419,66 +540,45 @@ unsafe extern "system" fn wnd_proc(
             if let Some(ctrl) = CONTROLLER.get() {
                 if cmd >= ID_QUICK_PRESET_BASE && cmd < ID_QUICK_PRESET_BASE + PRESETS.len() {
                     let preset = &PRESETS[cmd - ID_QUICK_PRESET_BASE];
-                    if ctrl.rules().toggle_preset(preset.id).is_ok() {
+                    if let Err(e) = ctrl.rules().toggle_preset(preset.id) {
+                        error(hwnd, &e)
+                    } else {
                         on_rules_changed();
                         ui::refresh_settings_window();
                     }
                     return 0;
                 }
                 match cmd {
-                    ID_START => {
-                        if let Err(e) = ctrl.start() {
-                            let title_w = to_wide("Steam SNI Proxy Error");
-                            let msg_w = to_wide(&format!("Failed to start proxy: {e}"));
-                            MessageBoxW(hwnd, msg_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
+                    ID_START | ID_STOP | ID_RESTART | ID_MANAGE | ID_EXIT => {
+                        let action = match cmd {
+                            ID_START => START,
+                            ID_STOP => STOP,
+                            ID_RESTART => RESTART,
+                            ID_MANAGE => OPEN,
+                            _ => EXIT,
+                        };
+                        if let Err(e) = dispatch(hwnd, ctrl, action) {
+                            update_tray_tip(hwnd, ctrl);
+                            error(hwnd, &e)
                         }
-                        update_tray_tip(hwnd, ctrl);
-                    }
-                    ID_STOP => {
-                        ctrl.stop();
-                        update_tray_tip(hwnd, ctrl);
-                    }
-                    ID_RESTART => {
-                        if let Err(e) = ctrl.restart() {
-                            let title_w = to_wide("Steam SNI Proxy Error");
-                            let msg_w = to_wide(&format!("Failed to restart proxy: {e}"));
-                            MessageBoxW(hwnd, msg_w.as_ptr(), title_w.as_ptr(), MB_OK | MB_ICONERROR);
-                        }
-                        update_tray_tip(hwnd, ctrl);
-                    }
-                    ID_MANAGE => {
-                        ui::open_settings_window(ctrl.rules().clone(), on_rules_changed);
                     }
                     ID_STATUS => {
                         show_status_dialog(hwnd, ctrl);
                     }
                     ID_STARTUP => {
-                        cmd_startup(!is_startup_enabled());
+                        if let Err(e) = cmd_startup(!is_startup_enabled()) {
+                            error(hwnd, &e)
+                        }
                     }
+
                     ID_SET_DNS => {
-                        if let Ok(exe) = std::env::current_exe() {
-                            let verb = to_wide("runas");
-                            let file = to_wide(&exe.display().to_string());
-                            let params = to_wide("set-google-dns");
-                            ShellExecuteW(
-                                hwnd,
-                                verb.as_ptr(),
-                                file.as_ptr(),
-                                params.as_ptr(),
-                                null(),
-                                0,
-                            );
-                        }
-                    }
-                    ID_EXIT => {
-                        let settings_hwnd = ui::current_settings_hwnd();
-                        if settings_hwnd != 0 {
-                            DestroyWindow(settings_hwnd);
-                        }
-                        ctrl.stop();
-                        let nid = make_nid(hwnd, "");
-                        Shell_NotifyIconW(NIM_DELETE, &nid);
-                        DestroyWindow(hwnd);
+                        let msg=to_wide("Optional system change. The proxy already uses Google DNS.\n\nIn an Administrator terminal, use Get-NetAdapter to find the interface index, then run\nsteam-sni-proxy.exe set-google-dns <index>\n\nOnly automatic IPv4 DNS on DHCP adapters is eligible. To undo, run\nsteam-sni-proxy.exe restore-dns <index>.");
+                        MessageBoxW(
+                            hwnd,
+                            msg.as_ptr(),
+                            to_wide("Google DNS").as_ptr(),
+                            MB_ICONINFORMATION,
+                        );
                     }
                     _ => {}
                 }
@@ -494,20 +594,21 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn run_tray() -> Result<(), Box<dyn std::error::Error>> {
-    let mutex_name = to_wide("Local\\SteamSNIProxyTrayMutex");
-    let mutex = unsafe { CreateMutexW(null_mut(), 0, mutex_name.as_ptr()) };
-    if mutex == 0 {
-        return Err("CreateMutexW failed".into());
+    let Some(_instance) = acquire()? else {
+        for _ in 0..100 {
+            if present() {
+                return Ok(request(START)?);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50))
+        }
+        return Err("existing tray unresponsive".into());
+    };
+    if pac::restore()? {
+        return Err(
+            "Recovered after external proxy changes; review settings before starting".into(),
+        );
     }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        unsafe { CloseHandle(mutex) };
-        return Ok(());
-    }
-
-    let ctrl = ProxyController::new();
-    let _ = ctrl.start();
-    let _ = CONTROLLER.set(ctrl);
-
+    let ctrl = ProxyController::new()?;
     let class_name = to_wide("SteamSNIProxyTrayWindow");
     let window_name = to_wide("Steam SNI Proxy");
 
@@ -528,7 +629,6 @@ pub fn run_tray() -> Result<(), Box<dyn std::error::Error>> {
             h_icon_sm: 0,
         };
         if RegisterClassExW(&wc) == 0 {
-            CloseHandle(mutex);
             return Err("RegisterClassExW failed".into());
         }
 
@@ -547,19 +647,24 @@ pub fn run_tray() -> Result<(), Box<dyn std::error::Error>> {
             null_mut(),
         );
         if hwnd == 0 {
-            CloseHandle(mutex);
             return Err("CreateWindowExW failed".into());
         }
 
-        if let Some(ctrl_ref) = CONTROLLER.get() {
-            let tip = if ctrl_ref.is_running() {
-                "Steam SNI Proxy - Running (127.0.0.1:18888)"
-            } else {
-                "Steam SNI Proxy - Stopped"
-            };
-            let nid = make_nid(hwnd, tip);
-            Shell_NotifyIconW(NIM_ADD, &nid);
+        let taskbar = windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
+            to_wide("TaskbarCreated").as_ptr(),
+        );
+        if taskbar == 0 || Shell_NotifyIconW(NIM_ADD, &make_nid(hwnd, "Steam SNI Proxy")) == 0 {
+            DestroyWindow(hwnd);
+            return Err("Tray initialization failed".into());
         }
+        let _ = TASKBAR.set(taskbar);
+        if let Err(e) = ctrl.start() {
+            Shell_NotifyIconW(NIM_DELETE, &make_nid(hwnd, ""));
+            DestroyWindow(hwnd);
+            return Err(e.into());
+        }
+        let ctrl = CONTROLLER.get_or_init(|| ctrl);
+        update_tray_tip(hwnd, ctrl);
         trim_working_set();
 
         let mut msg = MSG {
@@ -570,17 +675,30 @@ pub fn run_tray() -> Result<(), Box<dyn std::error::Error>> {
             time: 0,
             pt: POINT { x: 0, y: 0 },
         };
-        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+        let result = loop {
+            let code = GetMessageW(&mut msg, 0, 0, 0);
+            if code <= 0 {
+                break code;
+            }
             let settings_hwnd = ui::current_settings_hwnd();
             if settings_hwnd != 0 && IsDialogMessageW(settings_hwnd, &msg) != 0 {
                 continue;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        };
+        BUSY.set(true);
+        let stopped = ctrl.stop();
+        let settings = ui::current_settings_hwnd();
+        if settings != 0 {
+            DestroyWindow(settings);
         }
-
-        CloseHandle(mutex);
+        Shell_NotifyIconW(NIM_DELETE, &make_nid(hwnd, ""));
+        DestroyWindow(hwnd);
+        stopped?;
+        if result < 0 {
+            return Err("GetMessageW failed".into());
+        }
     }
-
     Ok(())
 }

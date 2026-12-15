@@ -1,11 +1,12 @@
 [package]
 name = "steam-sni-proxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight Steam-only local SNI-splitting proxy with PAC auto-routing for Windows"
 license = "MIT"
 
 [dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Registry", "Win32_Networking_WinInet", "Win32_UI_WindowsAndMessaging", "Win32_Security_Cryptography"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "signal", "macros"] }
 
 [profile.release]

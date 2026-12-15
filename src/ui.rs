@@ -1,6 +1,8 @@
+#![allow(clippy::upper_case_acronyms)]
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 
 use crate::rules::{PresetKind, RulesStore, PRESETS};
 
@@ -134,12 +136,7 @@ extern "system" {
     fn GetWindowTextLengthW(h_wnd: isize) -> i32;
     fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
     fn SetWindowTextW(h_wnd: isize, lp_string: *const u16) -> i32;
-    fn AdjustWindowRectEx(
-        lp_rect: *mut RECT,
-        dw_style: u32,
-        b_menu: i32,
-        dw_ex_style: u32,
-    ) -> i32;
+    fn AdjustWindowRectEx(lp_rect: *mut RECT, dw_style: u32, b_menu: i32, dw_ex_style: u32) -> i32;
     fn SystemParametersInfoW(
         ui_action: u32,
         ui_param: u32,
@@ -163,8 +160,18 @@ struct SettingsUiState {
     on_change: fn(),
 }
 
+impl Drop for SettingsUiState {
+    fn drop(&mut self) {
+        if self.hfont != 0 {
+            unsafe {
+                DeleteObject(self.hfont);
+            }
+        }
+    }
+}
+
 thread_local! {
-    static SETTINGS_UI: RefCell<Option<SettingsUiState>> = const { RefCell::new(None) };
+    static SETTINGS_UI: RefCell<Option<Rc<SettingsUiState>>> = const { RefCell::new(None) };
     static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
 }
 
@@ -177,13 +184,9 @@ pub fn current_settings_hwnd() -> isize {
 }
 
 pub fn refresh_settings_window() {
-    SETTINGS_UI.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(state) = borrow.as_ref() else {
-            return;
-        };
-        sync_controls_from_rules(state);
-    });
+    if let Some(state) = SETTINGS_UI.with(|cell| cell.borrow().clone()) {
+        sync_controls_from_rules(&state);
+    }
 }
 
 fn sync_controls_from_rules(state: &SettingsUiState) {
@@ -327,12 +330,8 @@ unsafe extern "system" fn settings_wnd_proc(
             let cmd_id = w_param & 0xFFFF;
             let notify_code = (w_param >> 16) & 0xFFFF;
 
-            SETTINGS_UI.with(|cell| {
-                let borrow = cell.borrow();
-                let Some(state) = borrow.as_ref() else {
-                    return;
-                };
-
+            if let Some(owned) = SETTINGS_UI.with(|cell| cell.borrow().clone()) {
+                let state = &*owned;
                 if cmd_id >= ID_PRESET_BASE && cmd_id < ID_PRESET_BASE + PRESETS.len() {
                     if notify_code == BN_CLICKED {
                         let idx = cmd_id - ID_PRESET_BASE;
@@ -351,21 +350,25 @@ unsafe extern "system" fn settings_wnd_proc(
                                 );
                                 (state.on_change)();
                             }
-                            Err(e) => set_feedback(state, &e),
+                            Err(e) => {
+                                let _ = state.rules.reload();
+                                sync_controls_from_rules(state);
+                                set_feedback(state, &e)
+                            }
                         }
                     }
                 } else if cmd_id == IDOK && notify_code == BN_CLICKED {
                     handle_add_domain(state);
-                } else if cmd_id == ID_BTN_REMOVE && notify_code == BN_CLICKED {
-                    handle_remove_selected(state);
-                } else if cmd_id == ID_LIST_DOMAINS && notify_code == LBN_DBLCLK {
+                } else if (cmd_id == ID_BTN_REMOVE && notify_code == BN_CLICKED)
+                    || (cmd_id == ID_LIST_DOMAINS && notify_code == LBN_DBLCLK)
+                {
                     handle_remove_selected(state);
                 } else if (cmd_id == ID_BTN_CLOSE || cmd_id == IDCANCEL)
                     && notify_code == BN_CLICKED
                 {
                     DestroyWindow(hwnd);
                 }
-            });
+            }
             0
         }
         WM_CLOSE => {
@@ -373,13 +376,8 @@ unsafe extern "system" fn settings_wnd_proc(
             0
         }
         WM_DESTROY => {
-            SETTINGS_UI.with(|cell| {
-                if let Some(state) = cell.borrow_mut().take() {
-                    if state.hfont != 0 {
-                        DeleteObject(state.hfont);
-                    }
-                }
-            });
+            let old = SETTINGS_UI.with(|cell| cell.borrow_mut().take());
+            drop(old);
             crate::tray::trim_working_set();
             0
         }
@@ -392,30 +390,20 @@ unsafe fn create_ui_font() -> isize {
     let dpi = if hdc != 0 {
         let d = GetDeviceCaps(hdc, LOGPIXELSY);
         ReleaseDC(0, hdc);
-        if d > 0 { d } else { 96 }
+        if d > 0 {
+            d
+        } else {
+            96
+        }
     } else {
         96
     };
     let height = -((9 * dpi + 36) / 72);
     let face = to_wide("Segoe UI");
-    CreateFontW(
-        height,
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        face.as_ptr(),
-    )
+    CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr())
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_child(
     class_name: &str,
     text: &str,
@@ -507,12 +495,7 @@ pub fn open_settings_window(rules: RulesStore, on_change: fn()) {
             right: 1280,
             bottom: 720,
         };
-        SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            &mut work as *mut RECT as *mut c_void,
-            0,
-        );
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut RECT as *mut c_void, 0);
         let pos_x = work.left + ((work.right - work.left - win_w) / 2).max(0);
         let pos_y = work.top + ((work.bottom - work.top - win_h) / 2).max(0);
 
@@ -744,7 +727,7 @@ pub fn open_settings_window(rules: RulesStore, on_change: fn()) {
         sync_controls_from_rules(&state);
 
         SETTINGS_UI.with(|cell| {
-            *cell.borrow_mut() = Some(state);
+            *cell.borrow_mut() = Some(Rc::new(state));
         });
 
         SetForegroundWindow(hwnd);
