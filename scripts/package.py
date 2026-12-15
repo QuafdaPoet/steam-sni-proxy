@@ -46,7 +46,10 @@ exe.write_bytes(binary)
 zip_path = out / f"steam-sni-proxy-v{version}-windows-x64.zip"
 with ZipFile(zip_path, "w") as archive:
     for path in [exe, Path("README.md"), Path("CHANGELOG.md"), Path("LICENSE")]:
-        archive.writestr(ZipInfo(path.name), path.read_bytes())
+        data = path.read_bytes()
+        if path != exe:
+            data = data.replace(b"\r\n", b"\n")
+        archive.writestr(ZipInfo(path.name), data)
 with ZipFile(zip_path) as archive:
     if archive.testzip() or archive.read(exe.name) != binary:
         raise SystemExit("Package verification failed")

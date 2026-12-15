@@ -16,7 +16,7 @@ with winreg.CreateKey(winreg.HKEY_CURRENT_USER, key) as settings:
         for i in range(winreg.QueryInfoKey(settings)[1])
     ):
         raise SystemExit("Existing proxy state")
-exe = next(Path("target/dist").glob("*/steam-sni-proxy.exe")).resolve()
+exe = (Path("target/dist") / os.environ["GITHUB_SHA"] / "steam-sni-proxy.exe").resolve()
 os.environ["APPDATA"] = str(exe.parent)
 addr = ("127.0.0.1", 18888)
 
